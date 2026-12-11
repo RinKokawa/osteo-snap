@@ -71,6 +71,10 @@ button svg,.ui-icon{width:18px;height:18px;display:block;flex:none;fill:none;str
 #trayCount{white-space:nowrap;font-size:11px;font-weight:550;color:var(--sub);background:#edf0e7;padding:4px 8px;border-radius:5px}
 #tray{flex:1;min-height:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:minmax(0,1fr);gap:8px}
 .bone-card{position:relative;display:flex;flex-direction:column;min-height:0;min-width:0;padding:5px 8px 8px;overflow:hidden;align-items:stretch;text-align:left;border:1px solid #dce0d2;border-radius:9px;background:linear-gradient(145deg,#f7f7ef,#eff1e6);user-select:none;touch-action:none;transition:border-color .15s,background-color .15s,box-shadow .15s}
+.bone-card:not(:disabled){cursor:grab}
+.bone-card.carrying,.specimen-window:is([data-phase="dragging"],[data-phase="aligned"]) canvas{cursor:grabbing}
+.bone-card.carrying .thumb{opacity:.29}
+.carried-thumb{position:fixed;left:0;top:0;z-index:20;object-fit:contain;pointer-events:none;filter:drop-shadow(1px 6px 4px #253c322e)}
 .bone-card:hover:not(:disabled){border-color:#95ad90;background:#edf1e4}
 .bone-card.is-selected,.bone-card[aria-pressed="true"]{background:#e6eedf;border-color:#508365;box-shadow:inset 0 0 0 1px #508365}
 .bone-card .thumb{position:relative;flex:1;display:flex;min-height:0;min-width:0;align-items:center;justify-content:center;overflow:hidden;pointer-events:none}
@@ -200,7 +204,7 @@ kbd{font:inherit;white-space:nowrap}
       <div class="view-tag"><svg class="ui-icon" aria-hidden="true"><use href="#i-view"/></svg><span id="viewLabel">正面观</span><span id="sideNote">人体左侧在画面右边</span></div>
     </div>
     <div class="stage-foot"><span class="status-icon" aria-hidden="true"><svg class="ui-icon"><use href="#i-hand"/></svg></span>
-      <div class="status-copy" aria-live="polite" aria-atomic="true"><p id="status">选择一块骨骼开始拼装</p><p id="hintText">拖到对应关节，等骨骼转正后松手。</p></div>
+      <div class="status-copy" aria-live="polite" aria-atomic="true"><p id="status">选择一块骨骼开始拼装</p><p id="hintText">握住骨件贴近对应轮廓，转正后松手。</p></div>
       <button type="button" class="tool" id="focusPartBtn" disabled title="放大所选骨件的关节位置"><svg aria-hidden="true"><use href="#i-zoom"/></svg><span>查看关节</span></button>
     </div>
   </section>
@@ -217,8 +221,8 @@ kbd{font:inherit;white-space:nowrap}
 <dialog id="helpDialog" aria-labelledby="helpTitle">
   <div class="dialog-heading"><h2 id="helpTitle">操作说明</h2><button type="button" class="tool icon-only" id="closeHelpBtn" title="关闭" aria-label="关闭操作说明"><svg aria-hidden="true"><use href="#i-x"/></svg></button></div>
   <dl class="dialog-rows">
-    <div><dt>拖动拼装</dt><dd>从托盘拿起骨件，靠近相应关节。骨件会在手中转正，松手即可归位。</dd></div>
-    <div><dt>点按拼装</dt><dd>先点选托盘里的骨件，再点模型上对应的关节。正面观察时，人体的左侧在画面右边。</dd></div>
+    <div><dt>拖动拼装</dt><dd>按住缩略图里的骨件，把抓住的那一段移到骨架相应部位。骨件会在手中逐渐转正，松手归位，移开就能继续比较。</dd></div>
+    <div><dt>点按拼装</dt><dd>先点选托盘里的骨件，再点模型上对应骨件的轮廓。正面观察时，人体的左侧在画面右边。</dd></div>
     <div><dt>观察关节</dt><dd id="inspectHelp">选中骨件后点“查看关节”可放大相应位置。拖动空白处旋转，滚轮或双指捏合缩放。</dd></div>
     <div><dt>切换练习</dt><dd>点击页首的拼装范围可切换练习。各练习在本页打开期间分别保留进度。</dd></div>
     <div><dt>键盘操作</dt><dd>用 <kbd>Tab</kbd> 聚焦骨件，按 <kbd>Enter</kbd> 拿起。用方向键移动，按住 <kbd>Shift</kbd> 微调。<kbd>Enter</kbd> 放置，<kbd>Esc</kbd> 放回。</dd></div>

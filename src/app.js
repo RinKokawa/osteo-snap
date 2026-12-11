@@ -61,6 +61,46 @@
     }
   }
 
+  // Keep the piece visible on its way from the tray to the 3D viewport.
+  function carryFromTray(card, event) {
+    const photo = card.querySelector('img');
+    if (!photo.currentSrc) return;
+    const box = photo.getBoundingClientRect();
+    const startsOnPhoto = event.clientY >= box.top && event.clientY <= box.bottom;
+    const startX = startsOnPhoto ? box.left : event.clientX - box.width / 2;
+    const startY = startsOnPhoto ? box.top : event.clientY - box.height / 2;
+    const carried = photo.cloneNode();
+    carried.className = 'carried-thumb';
+    carried.style.width = box.width + 'px';
+    carried.style.height = box.height + 'px';
+    carried.hidden = true;
+    carried.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(carried);
+    const events = new AbortController();
+    const options = {signal: events.signal};
+    const finish = up => {
+      if (up.pointerId != null && up.pointerId !== event.pointerId) return;
+      events.abort();
+      carried.remove();
+      card.classList.remove('carrying');
+    };
+    window.addEventListener('pointermove', move => {
+      if (move.pointerId !== event.pointerId) return;
+      const dx = move.clientX - event.clientX, dy = move.clientY - event.clientY;
+      if (!card.classList.contains('carrying') && Math.hypot(dx,dy) < 4) return;
+      card.classList.add('carrying');
+      const view = stage.getBoundingClientRect();
+      carried.hidden = move.clientX >= view.left && move.clientX <= view.right &&
+                       move.clientY >= view.top && move.clientY <= view.bottom;
+      if (!carried.hidden) carried.style.transform = 'translate(' + (startX+dx) + 'px,' + (startY+dy) + 'px)';
+    }, {...options, passive:true});
+    window.addEventListener('pointerup', finish, options);
+    window.addEventListener('pointercancel', finish, options);
+    window.addEventListener('blur', finish, options);
+    window.addEventListener('keydown', key => { if (key.key === 'Escape') finish(key); }, options);
+    window.addEventListener('hashchange', finish, options);
+  }
+
   function buildCards() {
     const fragment = document.createDocumentFragment();
     for (const piece of pieces) {
@@ -78,6 +118,7 @@
       card.addEventListener('pointerdown', event => {
         if (event.button !== 0 || !event.isPrimary) return;
         primeSound();
+        carryFromTray(card, event);
         bench.beginDrag(piece.id, event);
       });
       card.addEventListener('click', event => {
@@ -173,19 +214,19 @@
     stage.parentElement.dataset.phase = state.phase;
 
     const meta = stages[active];
-    let headline = '选择一块骨骼', detail = '从骨件盘拖到模型上，靠近对应位置后松手。';
+    let headline = '选择一块骨骼', detail = '按住骨件，沿着骨架上对应的轮廓放进去。';
     let name = meta.start, info = meta.cue;
     if (selected) {
       headline = '寻找' + selected.label + '的位置';
-      detail = '将骨件移向对应位置，观察它何时转正。';
+      detail = '把手里这段骨头贴近它的位置，观察整块骨件转正。';
       name = selected.label; info = selected.cue;
     }
     if (state.phase === 'wrong') {
-      headline = '位置还差一点'; detail = '看看形状和左右侧，再试一次。';
+      headline = '位置还差一点'; detail = '看看抓住的部位和左右侧；轮廓被挡住时，可以转到另一面。';
     } else if (state.phase === 'aligned') {
       headline = '已对准，松手归位'; detail = '也可以移开骨件，重新比较位置。';
     } else if (state.phase === 'selected' && selected) {
-      detail = '点击对应位置放下，或用“查看关节”放大观察。';
+      detail = '点击对应的骨骼轮廓放下，或点“查看关节”放大观察。';
     } else if (state.phase === 'placed' && last) {
       headline = last.label + '已归位'; detail = '继续拿取下一块骨骼。';
       name = last.label; info = last.fact;

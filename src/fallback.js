@@ -1,7 +1,6 @@
 /* Canvas renderer for devices without WebGL. Sprites are shaded from the same 3D meshes. */
 (() => {
   'use strict';
-  const TAU = 2 * Math.PI;
   const makeCanvas = (w, h) => Object.assign(document.createElement('canvas'), {width:w, height:h});
   function readBuffer(encoded, Type) {
     const binary = atob(encoded), bytes = new Uint8Array(binary.length);
@@ -79,6 +78,10 @@
       this.onChange = onChange || (() => {});
       this.onView = onView || (() => {});
       this.parts = new Map(model.parts.map(p => [p.id, decodePart(p)]));
+      this.fit = new window.OsteoFit(model.parts);
+      this.grip = this.motion = null;
+      this.weight = 0;
+      this.tick = 0;
       this.total = model.parts.filter(p => !p.fixed).length;
       this.center = middle(model.bounds);
       this.lookAt = [...this.center];
@@ -87,7 +90,7 @@
       this.thumbs = new Map();
       this.selected = this.lastId = this.drag = this.held = null;
       this.phase = 'idle';
-      this.yaw = this.angle = 0;
+      this.yaw = 0;
       this.zoom = 1;
       this.hints = false;
       this.touches = new Map();
@@ -142,6 +145,13 @@
       const viewX = cosine*this.lookAt[0] - sine*this.lookAt[2];
       return {box, scale, baseScale, cosine, sine, x:box.width*.5-viewX*scale, y:box.height*.5+this.lookAt[1]*scale};
     }
+    project(x,y,z,g=this.descriptor()) {
+      return {x:g.box.left+g.x+(g.cosine*x-g.sine*z)*g.scale, y:g.box.top+g.y-y*g.scale,
+        z:g.sine*x+g.cosine*z};
+    }
+    fitView(g=this.descriptor()) {
+      this.fit.setView((x,y,z) => this.project(x,y,z,g),g.box);
+    }
     targetScreen(id) {
       const part = this.parts.get(id);
       if (!part) return null;
@@ -163,39 +173,77 @@
       }
       return this.cache.get(key);
     }
+    looseAngle(id) {
+      const tilt = /^(femur|tibia|fibula|humerus|radius|ulna)/i.test(id) ? .91 : .22;
+      return id.endsWith('L') ? -tilt : tilt;
+    }
+    thumbLayout(id) {
+      const sprite = this.sheet(0).get(id);
+      const angle = this.looseAngle(id);
+      const c = Math.abs(Math.cos(angle)), s = Math.abs(Math.sin(angle));
+      const {width:w,height:h} = sprite.canvas;
+      return {sprite, angle, scale:Math.min(202/(w*c+h*s),114/(h*c+w*s))};
+    }
     thumbnail(id) {
       if (this.thumbs.has(id)) return this.thumbs.get(id);
       if (!this.parts.has(id)) return '';
-      const sprite = this.sheet(0).get(id).canvas, can = makeCanvas(240,132), ctx = can.getContext('2d');
-      const longBone = /^(femur|tibia|fibula|humerus|radius|ulna)/i.test(id);
-      const angle = longBone ? (id.endsWith('L') ? -.91 : .91) : 0;
-      const cs = Math.abs(Math.cos(angle)), sn = Math.abs(Math.sin(angle));
-      const scale = Math.min(202/(sprite.width*cs+sprite.height*sn),114/(sprite.height*cs+sprite.width*sn));
+      const {sprite,angle,scale} = this.thumbLayout(id);
+      const canvas=makeCanvas(240,132), ctx=canvas.getContext('2d');
       ctx.translate(120,66);
       ctx.rotate(angle);
       ctx.scale(scale,scale);
-      ctx.drawImage(sprite,-sprite.width/2,-sprite.height/2);
-      const data = can.toDataURL('image/png');
+      ctx.drawImage(sprite.canvas,-sprite.canvas.width/2,-sprite.canvas.height/2);
+      const data = canvas.toDataURL('image/png');
       this.thumbs.set(id,data);
       return data;
+    }
+    // Invert object-fit: contain and the thumbnail camera, then read the front
+    // surface. A grip on the distal end remains at that end through the drag.
+    trayGrip(id,e) {
+      const img=e.currentTarget?.querySelector?.('.thumb img');
+      if (!img) return null;
+      const rect=img.getBoundingClientRect(), fit=Math.min(rect.width/240,rect.height/132);
+      if (!fit || e.clientX<rect.left || e.clientX>rect.right || e.clientY<rect.top || e.clientY>rect.bottom) return null;
+      const {sprite,angle,scale}=this.thumbLayout(id);
+      const dx=(e.clientX-rect.left-rect.width/2)/(fit*scale);
+      const dy=(e.clientY-rect.top-rect.height/2)/(fit*scale);
+      const cos=Math.cos(angle), sin=Math.sin(angle);
+      const {width:w,height:h}=sprite.canvas;
+      const x=dx*cos+dy*sin+w/2, y=dy*cos-dx*sin+h/2;
+      // A few CSS pixels of edge tolerance lets thin shafts be held on touchscreens.
+      const margin=Math.min(18,(e.pointerType==='touch'?4:2)/(fit*scale));
+      let smallest=margin*margin, grip=null;
+      for (let row=Math.max(0,Math.floor(y-margin));row<=Math.min(h-1,Math.ceil(y+margin));row++) {
+        for (let col=Math.max(0,Math.floor(x-margin));col<=Math.min(w-1,Math.ceil(x+margin));col++) {
+          const depth=sprite.zBuffer[row*w+col], d=(row+.5-y)**2+(col+.5-x)**2;
+          if (d>smallest || !Number.isFinite(depth)) continue;
+          smallest=d;
+          grip=[sprite.x+(col+.5)/sprite.density,sprite.y-(row+.5)/sprite.density,depth];
+        }
+      }
+      return grip;
     }
 
     select(id) {
       const part = this.parts.get(id);
       if (!part || part.fixed || this.placed.has(id)) return false;
-      this.held = this.drag = null;
+      this.held = this.drag = this.grip = null;
+      this.weight = 0;
       this.selected = id;
       this.emit('selected',id);
       this.invalidate();
       return true;
     }
     beginDrag(id,e) {
-      if (e.button !== 0 || this.drag || this.pinch || !this.select(id)) return;
+      if (e.button !== 0 || this.drag || this.pinch || !this.parts.has(id)) return;
+      const grip = this.trayGrip(id,e);
+      if (!this.select(id)) return;
+      this.grip = grip;
       this.capture(e,'tray');
     }
     capture(e,source) {
       this.drag = {source, pointer:e.pointerId, x:e.clientX, y:e.clientY,
-        lastX:e.clientX, lastY:e.clientY, angle:this.yaw, moved:false};
+        lastX:e.clientX, lastY:e.clientY, angle:this.yaw, moved:false, touch:e.pointerType==='touch'};
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
       e.preventDefault();
     }
@@ -217,8 +265,9 @@
       const source = pan ? 'pan' : (this.selected && e.button === 0 ? 'stage' : 'orbit');
       this.capture(e,source);
       if (source === 'stage') {
+        this.grip=null;
         this.updateHeld(e.clientX,e.clientY);
-        if (!this.held.near && !this.frontPart(e.clientX,e.clientY)) this.drag.source = 'maybeOrbit';
+        if (!this.held?.near && !this.frontPart(e.clientX,e.clientY)) this.drag.source = 'maybeOrbit';
       }
     }
     pinchGeometry() {
@@ -271,35 +320,25 @@
       }
       return id;
     }
-    within(id,x,y) {
-      const g = this.descriptor(), box = g.box;
-      if (x<box.left || x>box.right || y<box.top || y>box.bottom) return false;
-      const target = this.targetScreen(id), distance = Math.hypot(x-target.x,y-target.y);
-      if (distance < 1.5) return true;
-      const tolerance = clamp(box.height*.039, 14,31);
-      // Reject a clearly nearer neighbouring joint before considering the mesh.
-      // Long bones can span their neighbour's socket in the current projection.
-      for (const p of this.parts.values()) {
-        if (p.fixed || p.id===id) continue;
-        const other = this.targetScreen(p.id);
-        const gap = Math.hypot(target.x-other.x,target.y-other.y);
-        if (gap<2.5) continue;
-        const d = Math.hypot(other.x-x,other.y-y);
-        if (d<Math.min(11,gap*.46) && d+1.4<distance) return false;
-      }
-      if (distance <= tolerance) return true;
-      return this.frontPart(x,y,g) === id;
-    }
     updateHeld(x,y) {
       if (!this.selected) return;
-      const near = this.within(this.selected,x,y);
-      if (!this.held) this.angle = -.65;
-      this.held = {x,y,near};
-      this.emit(near ? 'aligned' : 'dragging', this.selected);
+      const g=this.descriptor(), b=g.box;
+      if (x<b.left || x>b.right || y<b.top || y>b.bottom) {
+        this.held=null; this.weight=0;
+        this.emit('dragging',this.selected);this.invalidate();
+        return;
+      }
+      this.fitView(g);
+      const match=this.fit.sample(this.selected,x,y,{
+        wasReady:!!this.held?.near, grip:this.grip, touch:!!this.drag?.touch
+      });
+      this.held={x,y,near:match.ready,strength:match.strength};
+      this.emit(match.ready?'aligned':'dragging',this.selected);
       this.invalidate();
     }
     clearHeld() {
-      this.held = null;
+      this.held = this.grip = null;
+      this.weight = 0;
       if (this.selected) this.emit('selected',this.selected);
       this.invalidate();
     }
@@ -308,18 +347,27 @@
       if (this.pinch) { if(this.touches.size<2) this.pinch=null; return; }
       const d = this.drag;
       if (!d || d.pointer !== e.pointerId) return;
-      this.drag = null;
-      if (d.source === 'orbit' || d.source === 'pan' || (d.source==='tray' && !d.moved)) return;
+      if (d.source === 'orbit' || d.source === 'pan' || (d.source==='tray' && !d.moved)) {
+        this.drag=this.grip=null;
+        return;
+      }
       const id = this.selected;
-      if (!id) return;
+      if (!id) { this.drag=null; return; }
       this.updateHeld(e.clientX,e.clientY);
-      if (this.held.near) this.place(id);
-      else { this.held=null; this.emit('wrong',id); this.invalidate(); }
+      this.drag=null;
+      if (this.held?.near) this.place(id);
+      else {
+        this.releaseMotion(id,false);
+        this.held=this.grip=null; this.weight=0;
+        this.emit('wrong',id); this.invalidate();
+      }
     }
     place(id) {
       if (!this.parts.has(id) || this.parts.get(id).fixed || this.placed.has(id)) return;
+      this.releaseMotion(id,true);
       this.placed.add(id);
-      this.selected = this.held = this.drag = null;
+      this.selected = this.held = this.drag = this.grip = null;
+      this.weight=0;
       this.emit(this.placed.size === this.total ? 'complete':'placed',id);
       this.invalidate();
     }
@@ -334,7 +382,8 @@
     }
     key(e) {
       if (e.key === 'Escape') {
-        this.selected = this.held = this.drag = null;
+        this.selected = this.held = this.drag = this.grip = null;
+        this.weight=0;
         this.emit(this.placed.size===this.total ? 'complete':'idle',null);
         this.invalidate();
         return;
@@ -358,7 +407,8 @@
 
     restorePlaced(ids) {
       this.placed = new Set([...ids].filter(id=>this.parts.has(id) && !this.parts.get(id).fixed));
-      this.selected = this.lastId = this.held = this.drag = this.pinch = null;
+      this.selected = this.lastId = this.held = this.drag = this.pinch = this.grip = this.motion = null;
+      this.weight=0;
       this.touches.clear();
       this.phase = this.total && this.placed.size===this.total ? 'complete':'idle';
       this.onChange(this.state);
@@ -419,8 +469,50 @@
       this.listeners.abort();
       this.observer.disconnect();
       if (this.frame !== null) cancelAnimationFrame(this.frame);
-      this.frame = this.drag = this.pinch = this.held = null;
+      this.frame = this.drag = this.pinch = this.held = this.grip = this.motion = this.fit = null;
       this.touches.clear(); this.cache.clear(); this.thumbs.clear(); this.parts.clear();
+    }
+    spriteCenter(sprite,g) {
+      return {x:g.x+(sprite.x+sprite.w/2)*g.scale,y:g.y-(sprite.y-sprite.h/2)*g.scale};
+    }
+    freePose(id,g,s,weight) {
+      const part=this.parts.get(id), center=this.spriteCenter(s,g);
+      const grasp=this.grip || middle(part.bounds);
+      const p=this.project(...grasp,g);
+      const angle=this.looseAngle(id)*(1-weight);
+      const ax=p.x-g.box.left-center.x, ay=p.y-g.box.top-center.y;
+      const cos=Math.cos(angle), sin=Math.sin(angle);
+      // Guide the exact material point in the hand, then solve for the image
+      // center at the current rotation. Blending centers swings long bones wide.
+      const contactX=this.held.x-g.box.left+(p.x-this.held.x)*weight;
+      const contactY=this.held.y-g.box.top+(p.y-3-this.held.y)*weight;
+      return {x:contactX-ax*cos+ay*sin,y:contactY-ax*sin-ay*cos,angle};
+    }
+    paintSprite(s,g,pose,shadow,alpha=1) {
+      const c=this.context;
+      c.save();
+      c.globalAlpha=alpha;
+      c.translate(pose.x,pose.y); c.rotate(pose.angle);
+      if (shadow) {
+        c.shadowColor='rgba(42,54,43,.28)'; c.shadowBlur=5; c.shadowOffsetY=2;
+      }
+      c.drawImage(s.canvas,-s.w*g.scale/2,-s.h*g.scale/2,s.w*g.scale,s.h*g.scale);
+      c.restore();
+    }
+    releaseMotion(id,seat) {
+      if (!this.held) return;
+      const g=this.descriptor(), sprite=this.sheet().get(id);
+      this.motion={id,seat,from:this.freePose(id,g,sprite,this.weight),time:performance.now()};
+    }
+    highlight(sprite) {
+      if (!sprite.highlight) {
+        const {width,height}=sprite.canvas, mask=makeCanvas(width,height);
+        const c=mask.getContext('2d');
+        c.drawImage(sprite.canvas,0,0);
+        c.globalCompositeOperation='source-in';c.fillStyle='#4b9276';c.fillRect(0,0,width,height);
+        sprite.highlight=mask;
+      }
+      return sprite.highlight;
     }
     draw() {
       const g = this.descriptor(), {box,scale} = g, c = this.context, dpr = Math.min(2,devicePixelRatio||1);
@@ -429,27 +521,38 @@
       if (this.canvas.width!==w || this.canvas.height!==h) { this.canvas.width=w; this.canvas.height=h; }
       c.setTransform(dpr,0,0,dpr,0,0);
       c.clearRect(0,0,box.width,box.height);
+      const now=performance.now(), dt=this.tick?Math.min(.07,(now-this.tick)/1000):1/60;
+      this.tick=now;
       const sprites = this.sheet(), sorted = [...sprites].sort((a,b)=>a[1].depth-b[1].depth);
+      // The target itself lights up, following horns, shafts and articular surfaces.
       for (const [id,s] of sorted) {
-        const part = this.parts.get(id);
+        if (this.motion?.seat && this.motion.id===id) continue;
+        const part=this.parts.get(id), x=g.x+s.x*scale,y=g.y-s.y*scale;
         c.globalAlpha = part.fixed || this.placed.has(id) ? 1 : .38;
-        c.drawImage(s.canvas,g.x+s.x*scale,g.y-s.y*scale,s.w*scale,s.h*scale);
+        c.drawImage(s.canvas,x,y,s.w*scale,s.h*scale);
+        if (id===this.selected && (this.hints || this.weight>.02)) {
+          c.globalAlpha=Math.max(this.hints ? .32 : 0,this.weight*.42);
+          c.drawImage(this.highlight(s),x,y,s.w*scale,s.h*scale);
+        }
       }
       c.globalAlpha = 1;
-      if (!this.selected) return;
-      const t = this.targetScreen(this.selected), u=t.x-box.left, v=t.y-box.top;
-      if (this.hints || this.held?.near) {
-        c.save(); c.strokeStyle='#47806e'; c.lineWidth=1.5; c.setLineDash(this.held?.near?[]:[3,4]);
-        c.beginPath(); c.arc(u,v,this.held?.near?13:18,0,TAU); c.stroke(); c.restore();
+      if (this.motion) {
+        const m=this.motion,s=sprites.get(m.id), dest=this.spriteCenter(s,g), a=m.from;
+        const t=clamp((now-m.time)/(m.seat?165:105),0,1);
+        const k=1-(1-t)**3;
+        const pose=m.seat?{x:a.x+(dest.x-a.x)*k,y:a.y+(dest.y-a.y)*k,angle:a.angle*(1-k)}:
+          {x:a.x,y:a.y-4*k,angle:a.angle};
+        this.paintSprite(s,g,pose,m.seat&&t<.6,m.seat?1:1-k);
+        if (t===1) this.motion=null;
+        this.invalidate();
       }
-      if (!this.held) return;
-      const s = sprites.get(this.selected), tx=this.held.near?u:this.held.x-box.left, ty=this.held.near?v:this.held.y-box.top;
-      const targetAngle = this.held.near ? 0 : -.65;
-      this.angle += (targetAngle-this.angle)*.23;
-      c.save(); c.translate(tx,ty); c.rotate(this.angle); c.shadowColor='rgba(43,57,46,.24)'; c.shadowBlur=5; c.shadowOffsetY=3;
-      c.drawImage(s.canvas,g.x+s.x*scale-u,g.y-s.y*scale-v,s.w*scale,s.h*scale);
-      c.restore();
-      if (Math.abs(targetAngle-this.angle)>.003) this.invalidate();
+      if (!this.selected || !this.held) return;
+      const target=this.held.strength;
+      this.weight+=(target-this.weight)*(1-Math.exp(-18*dt));
+      if (Math.abs(target-this.weight)<.001) this.weight=target;
+      const sprite=sprites.get(this.selected);
+      this.paintSprite(sprite,g,this.freePose(this.selected,g,sprite,this.weight),true);
+      if (this.weight!==target) this.invalidate();
     }
   }
   window.FlatBoneWorkbench = FlatBoneWorkbench;

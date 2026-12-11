@@ -27,7 +27,7 @@ def build():
     ]
     if (SOURCE / "model/full.js").is_file():
         scripts.append("model/full.js")
-    scripts.extend(["engine.js", "fallback.js"])
+    scripts.extend(["snap-fit.js", "engine.js", "fallback.js"])
     license_text = (SOURCE / "vendor/THREE-LICENSE.txt").read_text(encoding="utf-8")
     replacements = {
         '<div id="credits"></div>': CREDITS,

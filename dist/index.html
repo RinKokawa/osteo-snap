@@ -71,6 +71,10 @@ button svg,.ui-icon{width:18px;height:18px;display:block;flex:none;fill:none;str
 #trayCount{white-space:nowrap;font-size:11px;font-weight:550;color:var(--sub);background:#edf0e7;padding:4px 8px;border-radius:5px}
 #tray{flex:1;min-height:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:minmax(0,1fr);gap:8px}
 .bone-card{position:relative;display:flex;flex-direction:column;min-height:0;min-width:0;padding:5px 8px 8px;overflow:hidden;align-items:stretch;text-align:left;border:1px solid #dce0d2;border-radius:9px;background:linear-gradient(145deg,#f7f7ef,#eff1e6);user-select:none;touch-action:none;transition:border-color .15s,background-color .15s,box-shadow .15s}
+.bone-card:not(:disabled){cursor:grab}
+.bone-card.carrying,.specimen-window:is([data-phase="dragging"],[data-phase="aligned"]) canvas{cursor:grabbing}
+.bone-card.carrying .thumb{opacity:.29}
+.carried-thumb{position:fixed;left:0;top:0;z-index:20;object-fit:contain;pointer-events:none;filter:drop-shadow(1px 6px 4px #253c322e)}
 .bone-card:hover:not(:disabled){border-color:#95ad90;background:#edf1e4}
 .bone-card.is-selected,.bone-card[aria-pressed="true"]{background:#e6eedf;border-color:#508365;box-shadow:inset 0 0 0 1px #508365}
 .bone-card .thumb{position:relative;flex:1;display:flex;min-height:0;min-width:0;align-items:center;justify-content:center;overflow:hidden;pointer-events:none}
@@ -200,7 +204,7 @@ kbd{font:inherit;white-space:nowrap}
       <div class="view-tag"><svg class="ui-icon" aria-hidden="true"><use href="#i-view"/></svg><span id="viewLabel">正面观</span><span id="sideNote">人体左侧在画面右边</span></div>
     </div>
     <div class="stage-foot"><span class="status-icon" aria-hidden="true"><svg class="ui-icon"><use href="#i-hand"/></svg></span>
-      <div class="status-copy" aria-live="polite" aria-atomic="true"><p id="status">选择一块骨骼开始拼装</p><p id="hintText">拖到对应关节，等骨骼转正后松手。</p></div>
+      <div class="status-copy" aria-live="polite" aria-atomic="true"><p id="status">选择一块骨骼开始拼装</p><p id="hintText">握住骨件贴近对应轮廓，转正后松手。</p></div>
       <button type="button" class="tool" id="focusPartBtn" disabled title="放大所选骨件的关节位置"><svg aria-hidden="true"><use href="#i-zoom"/></svg><span>查看关节</span></button>
     </div>
   </section>
@@ -217,8 +221,8 @@ kbd{font:inherit;white-space:nowrap}
 <dialog id="helpDialog" aria-labelledby="helpTitle">
   <div class="dialog-heading"><h2 id="helpTitle">操作说明</h2><button type="button" class="tool icon-only" id="closeHelpBtn" title="关闭" aria-label="关闭操作说明"><svg aria-hidden="true"><use href="#i-x"/></svg></button></div>
   <dl class="dialog-rows">
-    <div><dt>拖动拼装</dt><dd>从托盘拿起骨件，靠近相应关节。骨件会在手中转正，松手即可归位。</dd></div>
-    <div><dt>点按拼装</dt><dd>先点选托盘里的骨件，再点模型上对应的关节。正面观察时，人体的左侧在画面右边。</dd></div>
+    <div><dt>拖动拼装</dt><dd>按住缩略图里的骨件，把抓住的那一段移到骨架相应部位。骨件会在手中逐渐转正，松手归位，移开就能继续比较。</dd></div>
+    <div><dt>点按拼装</dt><dd>先点选托盘里的骨件，再点模型上对应骨件的轮廓。正面观察时，人体的左侧在画面右边。</dd></div>
     <div><dt>观察关节</dt><dd id="inspectHelp">选中骨件后点“查看关节”可放大相应位置。拖动空白处旋转，滚轮或双指捏合缩放。</dd></div>
     <div><dt>切换练习</dt><dd>点击页首的拼装范围可切换练习。各练习在本页打开期间分别保留进度。</dd></div>
     <div><dt>键盘操作</dt><dd>用 <kbd>Tab</kbd> 聚焦骨件，按 <kbd>Enter</kbd> 拿起。用方向键移动，按住 <kbd>Shift</kbd> 微调。<kbd>Enter</kbd> 放置，<kbd>Esc</kbd> 放回。</dd></div>
@@ -305,12 +309,260 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
 
 </script>
 <script>
+// Screen-space surface matching for orthographic views. All dimensions here are CSS pixels.
+(() => {
+  'use strict';
+
+  const CELL = 24;
+  const MARGIN = 64;
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+  function eased(start, end, value) {
+    const t = clamp((value - start) / (end - start), 0, 1);
+    return t * t * (3 - 2 * t);
+  }
+
+  function arrayFrom(value, Type) {
+    if (typeof value !== 'string') return value;
+    const raw = atob(value);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return new Type(bytes.buffer);
+  }
+
+  function projected(point) {
+    return [point.x ?? point[0], point.y ?? point[1], point.depth ?? point.z ?? point[2] ?? 0];
+  }
+
+  // The barycentric coordinates return a genuine 3D grip on the closest triangle.
+  // For edge-on triangles, projection to their three edges still gives a valid contact.
+  function testTriangle(geometry, i, x, y, hit) {
+    const {indices, screen} = geometry;
+    const a = indices[i] * 3, b = indices[i+1] * 3, c = indices[i+2] * 3;
+    const ax = screen[a], ay = screen[a+1], bx = screen[b], by = screen[b+1];
+    const cx = screen[c], cy = screen[c+1];
+    const abx = bx-ax, aby = by-ay, acx = cx-ax, acy = cy-ay, px = x-ax, py = y-ay;
+    const cross = abx*acy - aby*acx;
+
+    let u = 0, v = 0, nearestSq = Infinity;
+    if (Math.abs(cross) > 1e-7) {
+      u = (px*acy - py*acx)/cross;
+      v = (abx*py - aby*px)/cross;
+      if (u >= 0 && v >= 0 && u+v <= 1) nearestSq = 0;
+    }
+    if (nearestSq !== 0) {
+      if (hit.sq === 0) return;
+      const t = clamp((px*abx + py*aby)/(abx*abx + aby*aby || 1), 0, 1);
+      let dx = px-t*abx, dy = py-t*aby;
+      nearestSq = dx*dx+dy*dy; u = t; v = 0;
+      const bcx = cx-bx, bcy=cy-by;
+      const s = clamp(((x-bx)*bcx+(y-by)*bcy)/(bcx*bcx+bcy*bcy || 1),0,1);
+      dx = x-bx-s*bcx; dy = y-by-s*bcy;
+      const nextSq = dx*dx+dy*dy;
+      if (nextSq < nearestSq) { nearestSq=nextSq; u=1-s; v=s; }
+      const r = clamp((px*acx+py*acy)/(acx*acx+acy*acy || 1),0,1);
+      dx=px-r*acx; dy=py-r*acy;
+      const lastSq=dx*dx+dy*dy;
+      if (lastSq < nearestSq) { nearestSq=lastSq; u=0; v=r; }
+    }
+    if (nearestSq > hit.sq + 1e-6) return;
+    const depth = screen[a+2] + u*(screen[b+2]-screen[a+2]) + v*(screen[c+2]-screen[a+2]);
+    if (Math.abs(nearestSq-hit.sq) <= 1e-6 && depth <= hit.depth) return;
+    hit.sq=nearestSq; hit.depth=depth; hit.i=i; hit.u=u; hit.v=v;
+  }
+
+  class OsteoFit {
+    constructor(parts) {
+      this.parts = new Map(parts.map(p => [p.id, p]));
+      this.source = new Map();
+      this.viewMeshes = new Map();
+      this.shapes = new Map();
+      this.signature = null;
+      this.serial = 0;
+    }
+
+    setView(project, rect) {
+      const o = projected(project(0,0,0));
+      const basis = [project(1,0,0), project(0,1,0), project(0,0,1)]
+        .map(p => projected(p).map((v,i) => v-o[i]));
+      const left=rect.left ?? rect.x ?? 0, top=rect.top ?? rect.y ?? 0;
+      const sig = [...o,...basis.flat(),left,top,rect.width,rect.height];
+      if (this.signature && sig.every((v,i) => Math.abs(v-this.signature[i]) < 1e-6)) return;
+      this.signature=sig;
+      this.origin=o; this.basis=basis;
+      this.depthScale=Math.hypot(basis[0][2],basis[1][2],basis[2][2]);
+      this.depthMargin=.002*this.depthScale;
+      this.viewMeshes.clear(); this.shapes.clear();
+      this.gridX=Math.floor((left-MARGIN)/CELL);
+      this.gridY=Math.floor((top-MARGIN)/CELL);
+      this.cols=Math.ceil((left+rect.width+MARGIN)/CELL)-this.gridX+1;
+      this.rows=Math.ceil((top+rect.height+MARGIN)/CELL)-this.gridY+1;
+    }
+
+    project(x,y,z) {
+      const [a,b,c]=this.basis, o=this.origin;
+      return [o[0]+x*a[0]+y*b[0]+z*c[0],o[1]+x*a[1]+y*b[1]+z*c[1],o[2]+x*a[2]+y*b[2]+z*c[2]];
+    }
+
+    shape(part) {
+      if (this.shapes.has(part.id)) return this.shapes.get(part.id);
+      const [lo,hi]=part.bounds;
+      let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
+      for (const x of [lo[0],hi[0]]) for (const y of [lo[1],hi[1]]) for (const z of [lo[2],hi[2]]) {
+        const p=this.project(x,y,z);
+        x0=Math.min(x0,p[0]); x1=Math.max(x1,p[0]); y0=Math.min(y0,p[1]); y1=Math.max(y1,p[1]);
+      }
+      const entry={x0,x1,y0,y1,anchor:this.project(...part.anchor), short:Math.min(x1-x0,y1-y0), long:Math.max(x1-x0,y1-y0)};
+      this.shapes.set(part.id,entry);
+      return entry;
+    }
+
+    mesh(part) {
+      if (this.viewMeshes.has(part.id)) return this.viewMeshes.get(part.id);
+      if (!this.source.has(part.id)) {
+        this.source.set(part.id,{
+          vertices:arrayFrom(part.positions,Float32Array),
+          indices:arrayFrom(part.indices,Uint32Array)
+        });
+      }
+      const {vertices,indices}=this.source.get(part.id);
+      const screen=new Float64Array(vertices.length), cells=new Map();
+      const [a,b,c]=this.basis, o=this.origin;
+      for (let k=0;k<vertices.length;k+=3) {
+        const x=vertices[k],y=vertices[k+1],z=vertices[k+2];
+        screen[k]=o[0]+x*a[0]+y*b[0]+z*c[0];
+        screen[k+1]=o[1]+x*a[1]+y*b[1]+z*c[1];
+        screen[k+2]=o[2]+x*a[2]+y*b[2]+z*c[2];
+      }
+      for (let i=0;i<indices.length;i+=3) {
+        const a=indices[i]*3,b=indices[i+1]*3,c=indices[i+2]*3;
+        const ix0=Math.max(0,Math.floor(Math.min(screen[a],screen[b],screen[c])/CELL)-this.gridX);
+        const ix1=Math.min(this.cols-1,Math.floor(Math.max(screen[a],screen[b],screen[c])/CELL)-this.gridX);
+        const iy0=Math.max(0,Math.floor(Math.min(screen[a+1],screen[b+1],screen[c+1])/CELL)-this.gridY);
+        const iy1=Math.min(this.rows-1,Math.floor(Math.max(screen[a+1],screen[b+1],screen[c+1])/CELL)-this.gridY);
+        for (let iy=iy0;iy<=iy1;iy++) for (let ix=ix0;ix<=ix1;ix++) {
+          const key=iy*this.cols+ix;
+          let bucket=cells.get(key);
+          if (!bucket) {bucket=[]; cells.set(key,bucket);}
+          bucket.push(i);
+        }
+      }
+      const mesh={vertices,indices,screen,cells,marks:new Uint32Array(indices.length/3)};
+      this.viewMeshes.set(part.id,mesh);
+      return mesh;
+    }
+
+    nearest(part,x,y,radius) {
+      const b=this.shape(part);
+      if (x < b.x0-radius || x > b.x1+radius || y < b.y0-radius || y > b.y1+radius) return null;
+      const mesh=this.mesh(part), serial=++this.serial;
+      const firstX=Math.max(0,Math.floor((x-radius)/CELL)-this.gridX);
+      const lastX=Math.min(this.cols-1,Math.floor((x+radius)/CELL)-this.gridX);
+      const firstY=Math.max(0,Math.floor((y-radius)/CELL)-this.gridY);
+      const lastY=Math.min(this.rows-1,Math.floor((y+radius)/CELL)-this.gridY);
+      const hit={i:-1,sq:radius*radius,depth:-Infinity,u:0,v:0};
+      for (let iy=firstY;iy<=lastY;iy++) for (let ix=firstX;ix<=lastX;ix++) {
+        const faces=mesh.cells.get(iy*this.cols+ix);
+        if (!faces) continue;
+        for (const i of faces) {
+          const f=i/3;
+          if (mesh.marks[f]===serial) continue;
+          mesh.marks[f]=serial; testTriangle(mesh,i,x,y,hit);
+        }
+      }
+      if (hit.i < 0) return null;
+      const {vertices,indices}=mesh, a=3*indices[hit.i], b1=3*indices[hit.i+1], c=3*indices[hit.i+2];
+      hit.contact=[0,1,2].map(k=>vertices[a+k]+hit.u*(vertices[b1+k]-vertices[a+k])+hit.v*(vertices[c+k]-vertices[a+k]));
+      return hit;
+    }
+
+    pick(x,y) {
+      if (!this.signature) return null;
+      let owner=null, depth=-Infinity;
+      for (const part of this.parts.values()) {
+        if (part.fixed) continue;
+        const hit=this.nearest(part,x,y,.3);
+        if (hit && hit.depth>depth) {owner=part.id;depth=hit.depth;}
+      }
+      return owner;
+    }
+
+    sample(id,x,y,{wasReady=false,grip=null,touch=false}={}) {
+      const result={strength:0,ready:false,contact:null,distance:Infinity,blocked:false};
+      const part=this.parts.get(id);
+      if (!part || !this.signature || part.fixed) return result;
+      const shape=this.shape(part), socket=shape.anchor;
+      const aDist=Math.hypot(x-socket[0],y-socket[1]);
+      let gripDist=0;
+      if (grip) {
+        const held=this.project(grip.x ?? grip[0],grip.y ?? grip[1],grip.z ?? grip[2]);
+        gripDist=Math.hypot(x-held[0],y-held[1]);
+      }
+      const gripRegistered=!!grip && gripDist<(touch?4:3);
+      const explicitJoint=aDist<2.25 && (!grip || gripRegistered);
+      const fringe=clamp(15+shape.short*.12+(touch?5:0),16,38);
+      const hit=this.nearest(part,x,y,fringe);
+      if (!hit && !explicitJoint) return result;
+      const dist=hit?Math.sqrt(hit.sq):fringe;
+      let inner=clamp(2+shape.short*.042+(touch?2.5:0),2.8,8);
+      // Preserve the visible spaces between ribs, metacarpals and fingers.
+      if (/^ribs|^hand|^foot/.test(id)) inner=Math.min(inner,touch?3:1.7);
+      const selectedDepth=hit?.depth ?? socket[2];
+      let competingStrength=1;
+      for (const other of this.parts.values()) {
+        if (other===part||other.fixed) continue;
+        const otherShape=this.shape(other), p=otherShape.anchor;
+        const gap=Math.hypot(socket[0]-p[0],socket[1]-p[1]), toOther=Math.hypot(x-p[0],y-p[1]);
+        if (gap>2.5 && toOther<Math.min(4.5,gap*.33) && toOther+1.1<aDist) {
+          result.blocked=true; competingStrength=Math.min(competingStrength,.15);
+          continue;
+        }
+        const rival=this.nearest(other,x,y,Math.min(9,dist + 1.1));
+        if (!rival) continue;
+        const rivalDist=Math.sqrt(rival.sq);
+        const nearerSurface=rivalDist+.8<dist && rivalDist<2.6;
+        const frontDepth=rival.depth-selectedDepth;
+        const opposite=part.id.slice(0,-1)===other.id.slice(0,-1) && /[LR]$/.test(part.id);
+        // A millimetre-accurate contact at the same articulation (e.g. a
+        // patella in front of a femoral condyle) can be reached in this pose.
+        // An opposing limb or a substantially more anterior bone still occludes.
+        const sharedContact=!opposite && (explicitJoint || gripRegistered)
+          && frontDepth <= .022*this.depthScale && gap>2.5;
+        const occludes=dist<.8 && rivalDist<.3 && frontDepth>this.depthMargin && !sharedContact;
+        if (nearerSurface || occludes) {
+          competingStrength=Math.min(competingStrength,.2);
+          result.blocked=true;
+        }
+      }
+      const distance=explicitJoint ? Math.min(dist,aDist) : dist;
+      const contact=hit?.contact || part.anchor;
+      let gripGain=1;
+      if (grip) {
+        // Sliding the grip a little along a shaft is natural. Grabbing the
+        // opposite tip cannot pull a whole bone through the workspace.
+        const slack=clamp(shape.long*.33,12,82);
+        gripGain=1-eased(slack,slack+clamp(shape.long*.26,14,65),gripDist);
+      }
+      const strength=(1-eased(inner*.55,fringe,distance))*gripGain*competingStrength;
+      result.strength=strength;
+      result.ready=!result.blocked && gripGain >= (wasReady?.72:.8)
+        && distance <= inner*(wasReady?1.65:1);
+      result.contact=contact;
+      result.distance=distance;
+      return result;
+    }
+  }
+  globalThis.OsteoFit=OsteoFit;
+})();
+
+</script>
+<script>
 /* Bone assembly workbench. World space is in metres, anterior is +Z. */
 (() => {
   'use strict';
   const T = window.THREE;
   const UP = new T.Vector3(0, 1, 0);
-  const UNIT = new T.Quaternion();
+  const HOME_POSE = new T.Quaternion();
   const clamp = T.MathUtils.clamp;
   const V = (x, y, z) => new T.Vector3(x, y, z);
 
@@ -387,9 +639,7 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       lights(this.scene);
       this.ghostMat = new T.MeshStandardMaterial({color: 0x728178, roughness: 0.95, transparent: true, opacity: 0.34, depthWrite: false, side: T.FrontSide, vertexColors:true});
       this.boneMat = new T.MeshStandardMaterial({color: 0xd8c9ad, roughness: 0.78, metalness: 0, vertexColors: true});
-      this.previewMat = this.boneMat.clone();
-      this.previewMat.color.setHex(0xd5cbb0);
-      this.previewMat.emissive.setHex(0x1f2b1b);
+
       this.sceneBounds = new T.Box3();
       this.ghosts = [];
       for (const part of model.parts) this.addPart(part);
@@ -406,13 +656,30 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       this.plane = new T.Plane();
       this.normal = V();
       this.panVector = V();
-      this.aimPosition = V();
       this.aimRotation = new T.Quaternion();
       this.looseRotation = new T.Quaternion();
-      this.partsInMotion = new Set();
-      this.sockets = this.makeSocketIndicator();
+      this.partsInMotion = new Map();
+      this.fit = new window.OsteoFit(model.parts);
+      this.fitProject = (x, y, z) => {
+        const p = this.screenVector.set(x,y,z).project(this.camera), b = this.fitRect;
+        return {x:b.left+(p.x+1)*b.width*.5, y:b.top+(1-p.y)*b.height*.5, z:-p.z};
+      };
+      this.screenVector = V();
+      this.gripWorld = V();
+      this.currentGrip = V();
+      this.pointerWorld = V();
+      this.rotatedGrip = V();
+      this.seatHover = V();
+      this.frameTarget = V();
+      this.gripLocked = false;
+      this.pull = 0;
+      this.snapFit = {strength:0,ready:false};
+      this.guideMat = this.ghostMat.clone();
+      this.guideColor = new T.Color(0x418776);
+      this.guidePart = null;
+      this.photoFrames = new Map();
       this.contactShadow = this.makeShadow();
-      this.scene.add(this.sockets, this.contactShadow);
+      this.scene.add(this.contactShadow);
       this.hint = false;
       this.gesture = null;
       this.touches = new Map();
@@ -453,19 +720,6 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       this.pieces.set(data.id, part);
     }
 
-    makeSocketIndicator() {
-      const group = new T.Group();
-      const ringMesh = (inner, outer, color, opacity) => {
-        const material = new T.MeshBasicMaterial({color, opacity, transparent:true, side:T.DoubleSide, depthTest:false, depthWrite:false});
-        const mesh = new T.Mesh(new T.RingGeometry(inner, outer, 64), material);
-        mesh.renderOrder = 8; group.add(mesh); return mesh;
-      };
-      this.ringHalo = ringMesh(.83, 1.10, 0xfbf8dc, .75);
-      this.ringLine = ringMesh(.90, 1.00, 0x337563, .95);
-      this.ringDot = ringMesh(0,.13,0x397868,.9);
-      group.visible=false; return group;
-    }
-
     makeShadow() {
       const c=document.createElement('canvas');c.width=128;c.height=128;
       const cx=c.getContext('2d'); const grad=cx.createRadialGradient(64,64,1,64,64,62);
@@ -499,7 +753,7 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       this.contactShadow.quaternion.copy(this.camera.quaternion);
       this.contactShadow.scale.set(this.size.x*1.28,this.sceneHeight*.028,1);
       this.dirty=true;
-      this.updateSocket();
+      this.updateGuide();
     }
     resetView() {
       this.yaw=0;this.pitch=.015;this.zoom=1;this.pivot.copy(this.center);
@@ -551,12 +805,12 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       this.pivot.add(this.panVector).clamp(this.panBounds.min, this.panBounds.max);
       this.updateCamera();
     }
-    setHints(on) {this.hint=!!on;this.updateSocket();}
+    setHints(on) {this.hint=!!on;this.updateGuide();}
     setHint(on) {this.setHints(on);}
     setState(phase, id=this.state.selected, lastId=this.state.lastId) {
       if (phase===this.state.phase && id===this.state.selected && lastId===this.state.lastId) return;
       this.state={phase,selected:id,placed:[...this.placed],lastId};
-      this.updateSocket();this.onChange({...this.state,placed:[...this.placed]});this.dirty=true;
+      this.updateGuide();this.onChange({...this.state,placed:[...this.placed]});this.dirty=true;
     }
     targetScreen(id, b=this.canvas.getBoundingClientRect()) {
       const part=this.pieces.get(id); if (!part) return null;
@@ -564,35 +818,40 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       return {x:b.left+(p.x+1)*b.width/2,y:b.top+(1-p.y)*b.height/2};
     }
     getTargetScreen(id) {return this.targetScreen(id);}
-    updateSocket() {
-      if (!this.sockets||!this.camera) return;
+    updateGuide() {
+      if (!this.guideMat) return;
       const selected=this.pieces.get(this.state.selected);
-      const aligned=this.state.phase==='aligned';
-      const flash=this.flashEnd>performance.now();
-      const part=selected||(flash?this.pieces.get(this.state.lastId):null);
-      this.sockets.visible=!!(part && (this.hint||aligned||flash));
-      if (this.sockets.visible) {
-        this.sockets.position.copy(part.anchor);this.sockets.quaternion.copy(this.camera.quaternion);
-        this.sockets.scale.setScalar((this.camera.top-this.camera.bottom)*(aligned?.016:.013));
-        this.ringDot.visible=!aligned&&!flash;
+      if(this.guidePart?.ghost && this.guidePart!==selected) this.guidePart.ghost.material=this.ghostMat;
+      this.guidePart=selected;
+      if (selected?.ghost) {
+        const glow=Math.max(this.hint ? .65 : 0, this.isFloating ? this.pull : 0);
+        this.guideMat.color.copy(this.ghostMat.color).lerp(this.guideColor,glow);
+        this.guideMat.opacity=this.ghostMat.opacity+glow*.24;
+        selected.ghost.material=glow>.001?this.guideMat:this.ghostMat;
       }
       this.dirty=true;
     }
     select(id) {
       const part=this.pieces.get(id);if (!part||part.fixed||this.placed.has(id)) return false;
-      this.hideHeld();this.keyboardPoint=null;this.flashEnd=0;
+      this.hideHeld();this.keyboardPoint=null;
+      this.stopReturn(part);
+      this.gripLocked=false;
+      // Text or empty thumbnail space has no physical pickup point. Carry it
+      // from the middle until the surface under the pointer tells us where it fits.
+      part.geometry.boundingBox.getCenter(this.currentGrip);
+      this.pull=0;this.snapFit={strength:0,ready:false};
       this.setState('selected',id,null);return true;
     }
     hideHeld() {
       const old=this.pieces.get(this.state.selected);
       if (old&&!this.placed.has(old.id)) {old.mesh.visible=false;old.mesh.material=this.boneMat;}
-      this.isFloating=false;this.dirty=true;
+      this.isFloating=false;this.pull=0;this.snapFit={strength:0,ready:false};this.updateGuide();this.dirty=true;
     }
     cancel() {
       this.gesture=null;this.keyboardPoint=null;this.hideHeld();this.setState(this.placed.size===this.ghosts.length?'complete':'idle',null,null);
     }
     restorePlaced(ids = []) {
-      this.gesture=null;this.touches.clear();this.keyboardPoint=null;this.flashEnd=0;
+      this.gesture=null;this.touches.clear();this.keyboardPoint=null;this.pull=0;this.snapFit={strength:0,ready:false};
       this.isFloating=false;this.partsInMotion.clear();this.placed.clear();
       for (const id of ids) {
         const piece=this.pieces.get(id);
@@ -608,7 +867,7 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       }
       this.state={phase:this.placed.size===this.ghosts.length?'complete':'idle',
         selected:null, placed:[...this.placed], lastId:null};
-      this.updateSocket();this.onChange(this.state);this.dirty=true;
+      this.updateGuide();this.onChange(this.state);this.dirty=true;
     }
     reset() {this.restorePlaced([]);}
     restart() {this.reset();}
@@ -619,64 +878,128 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       this.pointer.set((x-b.left)/b.width*2-1,1-(y-b.top)/b.height*2);
       this.ray.setFromCamera(this.pointer,this.camera);
     }
-    hitGhost(x,y) {
+    syncFitView() {
+      this.fitRect=this.canvas.getBoundingClientRect();
+      this.fit.setView(this.fitProject,this.fitRect);
+    }
+    surfacePoint(id,x,y) {
+      const part=this.pieces.get(id);
+      if (!part?.ghost) return null;
       this.makeRay(x,y);
-      const hit=this.ray.intersectObjects(this.ghosts.filter(o=>o.visible),false);
-      return hit.length?hit[0].object.userData.boneId:null;
+      const hit=this.ray.intersectObject(part.ghost,false)[0];
+      return hit ? hit.point.sub(part.anchor) : null;
     }
-    loosePose(part) {
-      const side=part.id.endsWith('R')?-1:1;
-      const screenTurn=new T.Quaternion().setFromAxisAngle(V(0,0,1).applyQuaternion(this.camera.quaternion),side*.49);
-      const twist=new T.Quaternion().setFromAxisAngle(UP,side*.42);
-      return screenTurn.multiply(twist);
+    gripFromCard(part,e) {
+      const img=e.currentTarget?.querySelector?.('.thumb img');
+      if(!img) return null;
+      const b=img.getBoundingClientRect();
+      // CSS object-fit:contain letterboxes the photograph on compact cards.
+      const scale=Math.min(b.width/276,b.height/164);
+      if(scale<=0)return null;
+      const u=(e.clientX-b.left-(b.width-276*scale)/2)/(276*scale);
+      const v=(e.clientY-b.top-(b.height-164*scale)/2)/(164*scale);
+      return this.thumbnailPoint(part.id,u,v);
     }
-    moveHeld(x,y,allowTapHit=false) {
-      const part=this.pieces.get(this.state.selected);if(!part) return;
-      const inside=this.nearStage(x,y);
-      if(!inside){part.mesh.visible=false;this.isFloating=false;this.setState('dragging');return;}
-      const stage=this.canvas.getBoundingClientRect(), screen=this.targetScreen(part.id,stage);
-      const screenDist=Math.hypot(x-screen.x,y-screen.y);
-      const radius=clamp(stage.height*.039,14,31)*(part.id.startsWith('patella')?.78:1);
-      // Two knee landmarks can be only a few pixels apart. Reject the core of a
-      // distinguishable neighboring socket before applying the wider ease-in radius.
-      let anotherSocket=false;
-      if(screenDist>1.3){
-        for(const other of this.pieces.values()){
-          if(other.fixed||other===part)continue;
-          const q=this.targetScreen(other.id,stage), gap=Math.hypot(q.x-screen.x,q.y-screen.y);
-          if(gap<2.5)continue;
-          const d=Math.hypot(x-q.x,y-q.y);
-          if(d<Math.min(10,gap*.41) && d+1.2<screenDist){anotherSocket=true;break;}
-        }
+    thumbnailPoint(id,u,v) {
+      if(u<0||u>1||v<0||v>1)return null;
+      const part=this.pieces.get(id);
+      if(!part)return null;
+      const {bone,cam}=this.photoFrame(part);
+      this.ray.setFromCamera(this.pointer.set(u*2-1,1-v*2),cam);
+      const hit=this.ray.intersectObject(bone,false)[0];
+      return hit ? bone.worldToLocal(hit.point) : null;
+    }
+    setLoosePose(part) {
+      // Bring the very same view of the bone out of the photograph. This avoids
+      // flipping the shaft when its thumbnail crosses the edge of the workbench.
+      const photo=this.photoFrame(part);
+      this.looseRotation.copy(this.camera.quaternion).multiply(photo.group.quaternion);
+    }
+    stopReturn(part) {
+      if(this.partsInMotion.get(part)?.returning){
+        this.partsInMotion.delete(part);
+        part.mesh.visible=false;
+        part.mesh.material=this.boneMat;
       }
-      // Taps identify the rendered outline. While carrying a piece, its joint
-      // remains under the pointer, so contour assistance stays near that joint.
-      const contourEligible = allowTapHit || screenDist < radius * 2;
-      const near=!anotherSocket && (screenDist<radius*(this.state.phase==='aligned'?1.18:1)
-        || (contourEligible && this.hitGhost(x,y)===part.id));
-      this.makeRay(x,y);this.camera.getWorldDirection(this.normal);
-      this.plane.setFromNormalAndCoplanarPoint(this.normal,part.anchor);
-      this.ray.ray.intersectPlane(this.plane,this.aimPosition);
-      this.looseRotation.copy(this.loosePose(part));
-      if(!this.isFloating){part.mesh.position.copy(this.aimPosition);part.mesh.quaternion.copy(this.looseRotation);}
-      this.isFloating=true;part.mesh.visible=true;
-      if(near){
-        this.aimPosition.copy(part.anchor).addScaledVector(this.normal,-(this.camera.top-this.camera.bottom)*.009);
-        this.aimRotation.identity();part.mesh.material=this.previewMat;
-      }else{
-        this.aimPosition.addScaledVector(this.normal,-(this.camera.top-this.camera.bottom)*.025);
-        this.aimRotation.copy(this.looseRotation);part.mesh.material=this.boneMat;
+    }
+    moveHeld(x,y) {
+      const part=this.pieces.get(this.state.selected);
+      if(!part)return;
+      if(!this.nearStage(x,y)){
+        this.hideHeld();this.setState('dragging');return;
       }
-      this.setState(near?'aligned':'dragging');this.dirty=true;
+      this.syncFitView();
+      this.gripWorld.copy(part.anchor).add(this.currentGrip);
+      const sample=this.fit.sample(part.id,x,y,{
+        wasReady:this.isFloating && this.snapFit.ready,
+        grip:this.gripLocked?this.gripWorld.toArray():null,
+        touch:this.lastPointerType==='touch'
+      });
+      this.snapFit=sample;
+      this.makeRay(x,y);
+      this.camera.getWorldDirection(this.normal);
+      this.plane.setFromNormalAndCoplanarPoint(this.normal,this.gripWorld);
+      this.ray.ray.intersectPlane(this.plane,this.pointerWorld);
+      this.stopReturn(part);
+      this.setLoosePose(part);
+      if(!this.isFloating){
+        this.pull=0;
+        part.mesh.quaternion.copy(this.looseRotation);
+      }
+      this.isFloating=true;
+      part.mesh.visible=true;
+      this.setState(sample.ready?'aligned':'dragging');
+      this.poseHeld(part,0);
+      this.dirty=true;
+    }
+    poseHeld(part,dt) {
+      const response=1-Math.exp(-20*dt);
+      this.pull+=(this.snapFit.strength-this.pull)*response;
+      if(Math.abs(this.pull-this.snapFit.strength)<.001)this.pull=this.snapFit.strength;
+      this.aimRotation.copy(this.looseRotation).slerp(HOME_POSE,this.pull);
+      part.mesh.quaternion.copy(this.aimRotation);
+      // Transform the grabbed vertex using the current rotation before solving
+      // the origin. Away from a match that surface point stays under the finger.
+      this.rotatedGrip.copy(this.currentGrip).applyQuaternion(part.mesh.quaternion);
+      const frameHeight=this.camera.top-this.camera.bottom;
+      this.frameTarget.copy(this.pointerWorld).addScaledVector(this.normal,-frameHeight*.016);
+      const unitsPerPx=frameHeight/Math.max(1,this.fitRect.height);
+      const sizePx=2*part.geometry.boundingSphere.radius/unitsPerPx;
+      const liftPx=clamp(sizePx*.025,2,4);
+      this.seatHover.set(.35*liftPx*unitsPerPx,liftPx*unitsPerPx,frameHeight*.007)
+        .applyQuaternion(this.camera.quaternion).add(part.anchor).add(this.currentGrip);
+      // Interpolate the contact, not the mesh origin: rotating a long shaft
+      // around its center while also attracting its origin would overshoot.
+      part.mesh.position.copy(this.frameTarget).lerp(this.seatHover,this.pull).sub(this.rotatedGrip);
+      this.updateGuide();
     }
     commit() {
-      const id=this.state.selected,p=this.pieces.get(id);if(!p)return;
+      const id=this.state.selected,p=this.pieces.get(id);
+      if(!p)return;
       this.keyboardPoint=null;
-      if(this.state.phase!=='aligned'){
-        this.hideHeld(); this.setState('wrong',id,id);return;
+      if(!this.isFloating||!this.snapFit.ready){
+        const visible=this.isFloating && p.mesh.visible;
+        this.hideHeld();
+        if(visible){
+          // A slight retreat toward the tray makes a rejected drop legible
+          // without flying across the specimen or delaying the next attempt.
+          const units=(this.camera.top-this.camera.bottom)/Math.max(1,this.fitRect.height);
+          const worldDirection=V(this.trayPickup?.x>this.fitRect.left+this.fitRect.width/2?10:-10,4,0)
+            .multiplyScalar(units).applyQuaternion(this.camera.quaternion);
+          if(!p.returnMat){
+            p.returnMat=this.boneMat.clone();
+            p.returnMat.transparent=true;p.returnMat.depthWrite=false;
+          }
+          p.returnMat.opacity=1;p.mesh.material=p.returnMat;p.mesh.visible=true;
+          this.partsInMotion.set(p,{returning:true,start:performance.now(),
+            at:p.mesh.position.clone(),to:p.mesh.position.clone().add(worldDirection)});
+        }
+        this.setState('wrong',id,id);return;
       }
+      // Snapshot the pose actually visible at release. A quick drop still seats
+      // smoothly, while a held preview finishes with just the small insertion.
+      this.partsInMotion.set(p,{start:performance.now(),at:p.mesh.position.clone(),rot:p.mesh.quaternion.clone()});
       this.isFloating=false;this.placed.add(id);p.ghost.visible=false;p.mesh.visible=true;p.mesh.material=this.boneMat;
-      this.partsInMotion.add(p);this.flashEnd=performance.now()+440;
       this.setState(this.placed.size===this.ghosts.length?'complete':'placed',null,id);
     }
     capture(element,id) {
@@ -684,11 +1007,19 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
     }
     beginDrag(id,e) {
       if(e.button!==undefined && e.button!==0)return;
+      const part=this.pieces.get(id);
+      if(!part || part.fixed || this.placed.has(id))return;
+      // Publishing selection can resize a card; sample its current image first.
+      const contact=this.gripFromCard(part,e);
+      this.trayPickup={x:e.clientX,y:e.clientY};
       if(!this.select(id))return;
+      this.lastPointerType=e.pointerType;
+      if(contact){this.currentGrip.copy(contact);this.gripLocked=true;}
       e.preventDefault();this.capture(e.currentTarget||e.target,e.pointerId);
       this.gesture={mode:'card',pid:e.pointerId,x:e.clientX,y:e.clientY,moved:false};
     }
     startCanvas(e) {
+      this.lastPointerType=e.pointerType;
       if(e.pointerType==='touch')this.touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
       this.capture(this.canvas,e.pointerId);
       if(this.touches.size===2){
@@ -700,18 +1031,27 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       e.preventDefault();
       const pan = e.shiftKey || e.button===1;
       const held=this.state.selected && e.button===0 && !pan;
-      const screen=held?this.targetScreen(this.state.selected):null;
-      const nearTarget=screen && Math.hypot(e.clientX-screen.x,e.clientY-screen.y)<35;
-      const mode=pan?'pan':(held?(nearTarget||this.hitGhost(e.clientX,e.clientY)?'stage':'maybeOrbit'):'orbit');
+      if(held)this.syncFitView();
+      const touched=held?this.fit.pick(e.clientX,e.clientY):null;
+      const sample=held?this.fit.sample(this.state.selected,e.clientX,e.clientY,{touch:e.pointerType==='touch'}):null;
+      const mode=pan?'pan':(held?(touched||sample?.ready?'stage':'maybeOrbit'):'orbit');
+      if(held){
+        this.gripLocked=false;
+        // Tap-to-carry does not impose the original tray grip on a new touch.
+        if(sample?.contact && sample.strength>0){
+          this.currentGrip.fromArray(sample.contact).sub(this.pieces.get(this.state.selected).anchor);
+        }
+      }
       this.gesture={mode,pid:e.pointerId,x:e.clientX,y:e.clientY,lastX:e.clientX,lastY:e.clientY,moved:false};
-      if(held){this.keyboardPoint=null;this.moveHeld(e.clientX,e.clientY,true);}
+      if(held){this.keyboardPoint=null;this.moveHeld(e.clientX,e.clientY);}
     }
     movePointer(e) {
+      this.lastPointerType=e.pointerType;
       if(this.touches.has(e.pointerId)) this.touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
       const g=this.gesture;
       if(!g){
         if(e.pointerType==='mouse' && e.buttons===0 && this.state.selected && !this.keyboardPoint){
-          if(this.nearStage(e.clientX,e.clientY))this.moveHeld(e.clientX,e.clientY,true);
+          if(this.nearStage(e.clientX,e.clientY))this.moveHeld(e.clientX,e.clientY);
           else if(this.isFloating){this.hideHeld();this.setState('selected');}
         }
         return;
@@ -730,7 +1070,7 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       }else if(g.mode==='orbit'){
         if(g.moved){this.yaw-=(e.clientX-g.lastX)*.008;this.pitch=clamp(this.pitch+(e.clientY-g.lastY)*.006,-1.10,1.10);this.updateCamera();this.onView('自由视角');}
         g.lastX=e.clientX;g.lastY=e.clientY;
-      }else if(g.moved||g.mode==='stage')this.moveHeld(e.clientX,e.clientY,g.mode==='stage'&&!g.moved);
+      }else if(g.moved||g.mode==='stage')this.moveHeld(e.clientX,e.clientY);
     }
     endPointer(e,canceled) {
       this.touches.delete(e.pointerId);this.eventCapture.delete(e.pointerId);
@@ -740,8 +1080,8 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       this.gesture=null;
       if(g.mode==='orbit'||g.mode==='pan')return;
       if(canceled){this.hideHeld();this.setState('selected');return;}
-      if(g.mode==='card'&&!g.moved){this.setState('selected');return;}
-      this.moveHeld(e.clientX,e.clientY,g.mode==='stage'&&!g.moved);this.commit();
+      if(g.mode==='card'&&!g.moved){this.gripLocked=false;this.setState('selected');return;}
+      this.moveHeld(e.clientX,e.clientY);this.commit();
     }
     keyboard(e) {
       if(e.defaultPrevented||e.altKey||e.metaKey||e.ctrlKey||document.querySelector('dialog[open], [role="dialog"]:not([hidden])'))return;
@@ -787,7 +1127,8 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       for(const [id,element] of this.eventCapture || []) {
         if(element.hasPointerCapture(id))element.releasePointerCapture(id);
       }
-      const materials = new Set([this.boneMat,this.previewMat,this.ghostMat,this.photoMat]);
+      const materials = new Set([this.boneMat,this.ghostMat,this.guideMat,this.photoMat]);
+      for(const part of this.pieces?.values()||[])if(part.returnMat)materials.add(part.returnMat);
       const geometries = new Set();
       this.scene?.traverse(object=>{
         if(object.geometry)geometries.add(object.geometry);
@@ -797,7 +1138,7 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       for(const m of materials){m?.map?.dispose();m?.dispose();}
       this.photoTarget?.dispose();
       this.scene?.clear();this.photoScene?.clear();this.pieces?.clear();
-      this.photoCache?.clear();this.partsInMotion?.clear();this.eventCapture?.clear();
+      this.photoCache?.clear();this.photoFrames?.clear();this.partsInMotion?.clear();this.eventCapture?.clear();
       if(this.photoReader){this.photoReader.width=0;this.photoReader.height=0;}
       if(this.renderer){this.renderer.dispose();this.renderer.forceContextLoss();}
     }
@@ -805,24 +1146,47 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       if(this.stopped)return;
       const dt=Math.min(.06,(now-this.lastTick)/1000);this.lastTick=now;
       const selected=this.pieces.get(this.state.selected);
-      if(this.isFloating&&selected){
-        const aligned=this.state.phase==='aligned';
-        selected.mesh.position.lerp(this.aimPosition,1-Math.exp(-(aligned?17:37)*dt));
-        selected.mesh.quaternion.slerp(this.aimRotation,1-Math.exp(-(aligned?13:16)*dt));
+      if(this.isFloating && selected && this.pull!==this.snapFit.strength){
+        this.poseHeld(selected,dt);
+      }
+      for(const [part,insert] of this.partsInMotion){
+        if(insert.returning){
+          const t=clamp((now-insert.start)/115,0,1);
+          part.mesh.position.lerpVectors(insert.at,insert.to,t);
+          part.returnMat.opacity=(1-t)*(1-t);
+          if(t===1)this.stopReturn(part);
+          this.dirty=true;
+          continue;
+        }
+        const t=clamp((now-insert.start)/125,0,1);
+        const ease=1-Math.pow(1-t,3);
+        part.mesh.position.copy(insert.at).lerp(part.anchor,ease);
+        part.mesh.quaternion.copy(insert.rot).slerp(HOME_POSE,ease);
+        if(t===1)this.partsInMotion.delete(part);
         this.dirty=true;
       }
-      for(const part of this.partsInMotion){
-        const blend=1-Math.exp(-23*dt);
-        part.mesh.position.lerp(part.anchor,blend);part.mesh.quaternion.slerp(UNIT,blend);this.dirty=true;
-        if(part.mesh.position.distanceTo(part.anchor)<this.sceneHeight*.0003&&part.mesh.quaternion.angleTo(UNIT)<.008){part.mesh.position.copy(part.anchor);part.mesh.quaternion.identity();this.partsInMotion.delete(part);}
-      }
-      if(this.flashEnd){
-        const remaining=this.flashEnd-now;
-        if(remaining<=0){this.flashEnd=0;this.updateSocket();}
-        else if(!selected){this.sockets.scale.setScalar((this.camera.top-this.camera.bottom)*(.013+(1-remaining/440)*.022));this.ringLine.material.opacity=remaining/440;this.ringHalo.material.opacity=.6*remaining/440;this.dirty=true;}
-      }else if(this.ringLine.material.opacity!==.95){this.ringLine.material.opacity=.95;this.ringHalo.material.opacity=.75;}
       if(this.dirty){this.renderer.render(this.scene,this.camera);this.dirty=false;}
       this.request=requestAnimationFrame(this.drawFrame);
+    }
+    photoFrame(part) {
+      const cached=this.photoFrames.get(part.id);
+      if(cached)return cached;
+      const id=part.id;
+      const group=new T.Group();const bone=new T.Mesh(part.geometry,this.boneMat);
+      const localCentre=part.geometry.boundingBox.getCenter(V());bone.position.copy(localCentre).multiplyScalar(-1);group.add(bone);
+      const side=part.id.endsWith('R')?-1:1;
+      const dims=part.geometry.boundingBox.getSize(V());
+      const elongated=dims.y>Math.max(dims.x,dims.z)*1.8 && !/spine|rib|stern|sacr/i.test(id);
+      if(elongated)group.rotation.set(.08,.40*side,-.95*side);
+      else group.rotation.set(-.08,.24*side,-.08*side);
+      group.updateMatrixWorld(true);
+      const bounds=new T.Box3().setFromObject(group,true),size=bounds.getSize(V()),center=bounds.getCenter(V());
+      const aspect=276/164, h=Math.max(size.y,size.x/aspect)*1.13;
+      const cam=new T.OrthographicCamera(-h*aspect*.5,h*aspect*.5,h*.5,-h*.5,.0001,5);
+      cam.position.copy(center).add(V(0,0,1));cam.lookAt(center);cam.updateProjectionMatrix();cam.updateMatrixWorld(true);
+      const frame={group,bone,cam};
+      this.photoFrames.set(id,frame);
+      return frame;
     }
     thumbnail(id) {
       const part=this.pieces.get(id);if(!part)return '';
@@ -841,18 +1205,9 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
         this.photoPixels=new Uint8Array(276*164*4);
         this.photoImage=this.photoContext.createImageData(276,164);
       }
-      const group=new T.Group();const bone=new T.Mesh(part.geometry,this.photoMat);
-      const localCentre=part.geometry.boundingBox.getCenter(V());bone.position.copy(localCentre).multiplyScalar(-1);group.add(bone);
-      const side=part.id.endsWith('R')?-1:1;
-      const dims=part.geometry.boundingBox.getSize(V());
-      const elongated=dims.y>Math.max(dims.x,dims.z)*1.8 && !/spine|rib|stern|sacr/i.test(id);
-      if(elongated)group.rotation.set(.08,.40*side,-.95*side);
-      else group.rotation.set(-.08,.24*side,-.08*side);
-      this.photoScene.add(group);group.updateMatrixWorld(true);
-      const bounds=new T.Box3().setFromObject(group,true),size=bounds.getSize(V()),center=bounds.getCenter(V());
-      const aspect=276/164, h=Math.max(size.y,size.x/aspect)*1.13;
-      const cam=new T.OrthographicCamera(-h*aspect*.5,h*aspect*.5,h*.5,-h*.5,.0001,5);
-      cam.position.copy(center).add(V(0,0,1));cam.lookAt(center);cam.updateProjectionMatrix();
+      const {group,bone,cam}=this.photoFrame(part);
+      bone.material=this.photoMat;
+      this.photoScene.add(group);
       const previous=this.renderer.getRenderTarget();
       try {
         this.renderer.setRenderTarget(this.photoTarget);
@@ -880,7 +1235,6 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
 /* Canvas renderer for devices without WebGL. Sprites are shaded from the same 3D meshes. */
 (() => {
   'use strict';
-  const TAU = 2 * Math.PI;
   const makeCanvas = (w, h) => Object.assign(document.createElement('canvas'), {width:w, height:h});
   function readBuffer(encoded, Type) {
     const binary = atob(encoded), bytes = new Uint8Array(binary.length);
@@ -958,6 +1312,10 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       this.onChange = onChange || (() => {});
       this.onView = onView || (() => {});
       this.parts = new Map(model.parts.map(p => [p.id, decodePart(p)]));
+      this.fit = new window.OsteoFit(model.parts);
+      this.grip = this.motion = null;
+      this.weight = 0;
+      this.tick = 0;
       this.total = model.parts.filter(p => !p.fixed).length;
       this.center = middle(model.bounds);
       this.lookAt = [...this.center];
@@ -966,7 +1324,7 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       this.thumbs = new Map();
       this.selected = this.lastId = this.drag = this.held = null;
       this.phase = 'idle';
-      this.yaw = this.angle = 0;
+      this.yaw = 0;
       this.zoom = 1;
       this.hints = false;
       this.touches = new Map();
@@ -1021,6 +1379,13 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       const viewX = cosine*this.lookAt[0] - sine*this.lookAt[2];
       return {box, scale, baseScale, cosine, sine, x:box.width*.5-viewX*scale, y:box.height*.5+this.lookAt[1]*scale};
     }
+    project(x,y,z,g=this.descriptor()) {
+      return {x:g.box.left+g.x+(g.cosine*x-g.sine*z)*g.scale, y:g.box.top+g.y-y*g.scale,
+        z:g.sine*x+g.cosine*z};
+    }
+    fitView(g=this.descriptor()) {
+      this.fit.setView((x,y,z) => this.project(x,y,z,g),g.box);
+    }
     targetScreen(id) {
       const part = this.parts.get(id);
       if (!part) return null;
@@ -1042,39 +1407,77 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       }
       return this.cache.get(key);
     }
+    looseAngle(id) {
+      const tilt = /^(femur|tibia|fibula|humerus|radius|ulna)/i.test(id) ? .91 : .22;
+      return id.endsWith('L') ? -tilt : tilt;
+    }
+    thumbLayout(id) {
+      const sprite = this.sheet(0).get(id);
+      const angle = this.looseAngle(id);
+      const c = Math.abs(Math.cos(angle)), s = Math.abs(Math.sin(angle));
+      const {width:w,height:h} = sprite.canvas;
+      return {sprite, angle, scale:Math.min(202/(w*c+h*s),114/(h*c+w*s))};
+    }
     thumbnail(id) {
       if (this.thumbs.has(id)) return this.thumbs.get(id);
       if (!this.parts.has(id)) return '';
-      const sprite = this.sheet(0).get(id).canvas, can = makeCanvas(240,132), ctx = can.getContext('2d');
-      const longBone = /^(femur|tibia|fibula|humerus|radius|ulna)/i.test(id);
-      const angle = longBone ? (id.endsWith('L') ? -.91 : .91) : 0;
-      const cs = Math.abs(Math.cos(angle)), sn = Math.abs(Math.sin(angle));
-      const scale = Math.min(202/(sprite.width*cs+sprite.height*sn),114/(sprite.height*cs+sprite.width*sn));
+      const {sprite,angle,scale} = this.thumbLayout(id);
+      const canvas=makeCanvas(240,132), ctx=canvas.getContext('2d');
       ctx.translate(120,66);
       ctx.rotate(angle);
       ctx.scale(scale,scale);
-      ctx.drawImage(sprite,-sprite.width/2,-sprite.height/2);
-      const data = can.toDataURL('image/png');
+      ctx.drawImage(sprite.canvas,-sprite.canvas.width/2,-sprite.canvas.height/2);
+      const data = canvas.toDataURL('image/png');
       this.thumbs.set(id,data);
       return data;
+    }
+    // Invert object-fit: contain and the thumbnail camera, then read the front
+    // surface. A grip on the distal end remains at that end through the drag.
+    trayGrip(id,e) {
+      const img=e.currentTarget?.querySelector?.('.thumb img');
+      if (!img) return null;
+      const rect=img.getBoundingClientRect(), fit=Math.min(rect.width/240,rect.height/132);
+      if (!fit || e.clientX<rect.left || e.clientX>rect.right || e.clientY<rect.top || e.clientY>rect.bottom) return null;
+      const {sprite,angle,scale}=this.thumbLayout(id);
+      const dx=(e.clientX-rect.left-rect.width/2)/(fit*scale);
+      const dy=(e.clientY-rect.top-rect.height/2)/(fit*scale);
+      const cos=Math.cos(angle), sin=Math.sin(angle);
+      const {width:w,height:h}=sprite.canvas;
+      const x=dx*cos+dy*sin+w/2, y=dy*cos-dx*sin+h/2;
+      // A few CSS pixels of edge tolerance lets thin shafts be held on touchscreens.
+      const margin=Math.min(18,(e.pointerType==='touch'?4:2)/(fit*scale));
+      let smallest=margin*margin, grip=null;
+      for (let row=Math.max(0,Math.floor(y-margin));row<=Math.min(h-1,Math.ceil(y+margin));row++) {
+        for (let col=Math.max(0,Math.floor(x-margin));col<=Math.min(w-1,Math.ceil(x+margin));col++) {
+          const depth=sprite.zBuffer[row*w+col], d=(row+.5-y)**2+(col+.5-x)**2;
+          if (d>smallest || !Number.isFinite(depth)) continue;
+          smallest=d;
+          grip=[sprite.x+(col+.5)/sprite.density,sprite.y-(row+.5)/sprite.density,depth];
+        }
+      }
+      return grip;
     }
 
     select(id) {
       const part = this.parts.get(id);
       if (!part || part.fixed || this.placed.has(id)) return false;
-      this.held = this.drag = null;
+      this.held = this.drag = this.grip = null;
+      this.weight = 0;
       this.selected = id;
       this.emit('selected',id);
       this.invalidate();
       return true;
     }
     beginDrag(id,e) {
-      if (e.button !== 0 || this.drag || this.pinch || !this.select(id)) return;
+      if (e.button !== 0 || this.drag || this.pinch || !this.parts.has(id)) return;
+      const grip = this.trayGrip(id,e);
+      if (!this.select(id)) return;
+      this.grip = grip;
       this.capture(e,'tray');
     }
     capture(e,source) {
       this.drag = {source, pointer:e.pointerId, x:e.clientX, y:e.clientY,
-        lastX:e.clientX, lastY:e.clientY, angle:this.yaw, moved:false};
+        lastX:e.clientX, lastY:e.clientY, angle:this.yaw, moved:false, touch:e.pointerType==='touch'};
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
       e.preventDefault();
     }
@@ -1096,8 +1499,9 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       const source = pan ? 'pan' : (this.selected && e.button === 0 ? 'stage' : 'orbit');
       this.capture(e,source);
       if (source === 'stage') {
+        this.grip=null;
         this.updateHeld(e.clientX,e.clientY);
-        if (!this.held.near && !this.frontPart(e.clientX,e.clientY)) this.drag.source = 'maybeOrbit';
+        if (!this.held?.near && !this.frontPart(e.clientX,e.clientY)) this.drag.source = 'maybeOrbit';
       }
     }
     pinchGeometry() {
@@ -1150,35 +1554,25 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       }
       return id;
     }
-    within(id,x,y) {
-      const g = this.descriptor(), box = g.box;
-      if (x<box.left || x>box.right || y<box.top || y>box.bottom) return false;
-      const target = this.targetScreen(id), distance = Math.hypot(x-target.x,y-target.y);
-      if (distance < 1.5) return true;
-      const tolerance = clamp(box.height*.039, 14,31);
-      // Reject a clearly nearer neighbouring joint before considering the mesh.
-      // Long bones can span their neighbour's socket in the current projection.
-      for (const p of this.parts.values()) {
-        if (p.fixed || p.id===id) continue;
-        const other = this.targetScreen(p.id);
-        const gap = Math.hypot(target.x-other.x,target.y-other.y);
-        if (gap<2.5) continue;
-        const d = Math.hypot(other.x-x,other.y-y);
-        if (d<Math.min(11,gap*.46) && d+1.4<distance) return false;
-      }
-      if (distance <= tolerance) return true;
-      return this.frontPart(x,y,g) === id;
-    }
     updateHeld(x,y) {
       if (!this.selected) return;
-      const near = this.within(this.selected,x,y);
-      if (!this.held) this.angle = -.65;
-      this.held = {x,y,near};
-      this.emit(near ? 'aligned' : 'dragging', this.selected);
+      const g=this.descriptor(), b=g.box;
+      if (x<b.left || x>b.right || y<b.top || y>b.bottom) {
+        this.held=null; this.weight=0;
+        this.emit('dragging',this.selected);this.invalidate();
+        return;
+      }
+      this.fitView(g);
+      const match=this.fit.sample(this.selected,x,y,{
+        wasReady:!!this.held?.near, grip:this.grip, touch:!!this.drag?.touch
+      });
+      this.held={x,y,near:match.ready,strength:match.strength};
+      this.emit(match.ready?'aligned':'dragging',this.selected);
       this.invalidate();
     }
     clearHeld() {
-      this.held = null;
+      this.held = this.grip = null;
+      this.weight = 0;
       if (this.selected) this.emit('selected',this.selected);
       this.invalidate();
     }
@@ -1187,18 +1581,27 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       if (this.pinch) { if(this.touches.size<2) this.pinch=null; return; }
       const d = this.drag;
       if (!d || d.pointer !== e.pointerId) return;
-      this.drag = null;
-      if (d.source === 'orbit' || d.source === 'pan' || (d.source==='tray' && !d.moved)) return;
+      if (d.source === 'orbit' || d.source === 'pan' || (d.source==='tray' && !d.moved)) {
+        this.drag=this.grip=null;
+        return;
+      }
       const id = this.selected;
-      if (!id) return;
+      if (!id) { this.drag=null; return; }
       this.updateHeld(e.clientX,e.clientY);
-      if (this.held.near) this.place(id);
-      else { this.held=null; this.emit('wrong',id); this.invalidate(); }
+      this.drag=null;
+      if (this.held?.near) this.place(id);
+      else {
+        this.releaseMotion(id,false);
+        this.held=this.grip=null; this.weight=0;
+        this.emit('wrong',id); this.invalidate();
+      }
     }
     place(id) {
       if (!this.parts.has(id) || this.parts.get(id).fixed || this.placed.has(id)) return;
+      this.releaseMotion(id,true);
       this.placed.add(id);
-      this.selected = this.held = this.drag = null;
+      this.selected = this.held = this.drag = this.grip = null;
+      this.weight=0;
       this.emit(this.placed.size === this.total ? 'complete':'placed',id);
       this.invalidate();
     }
@@ -1213,7 +1616,8 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
     }
     key(e) {
       if (e.key === 'Escape') {
-        this.selected = this.held = this.drag = null;
+        this.selected = this.held = this.drag = this.grip = null;
+        this.weight=0;
         this.emit(this.placed.size===this.total ? 'complete':'idle',null);
         this.invalidate();
         return;
@@ -1237,7 +1641,8 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
 
     restorePlaced(ids) {
       this.placed = new Set([...ids].filter(id=>this.parts.has(id) && !this.parts.get(id).fixed));
-      this.selected = this.lastId = this.held = this.drag = this.pinch = null;
+      this.selected = this.lastId = this.held = this.drag = this.pinch = this.grip = this.motion = null;
+      this.weight=0;
       this.touches.clear();
       this.phase = this.total && this.placed.size===this.total ? 'complete':'idle';
       this.onChange(this.state);
@@ -1298,8 +1703,50 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       this.listeners.abort();
       this.observer.disconnect();
       if (this.frame !== null) cancelAnimationFrame(this.frame);
-      this.frame = this.drag = this.pinch = this.held = null;
+      this.frame = this.drag = this.pinch = this.held = this.grip = this.motion = this.fit = null;
       this.touches.clear(); this.cache.clear(); this.thumbs.clear(); this.parts.clear();
+    }
+    spriteCenter(sprite,g) {
+      return {x:g.x+(sprite.x+sprite.w/2)*g.scale,y:g.y-(sprite.y-sprite.h/2)*g.scale};
+    }
+    freePose(id,g,s,weight) {
+      const part=this.parts.get(id), center=this.spriteCenter(s,g);
+      const grasp=this.grip || middle(part.bounds);
+      const p=this.project(...grasp,g);
+      const angle=this.looseAngle(id)*(1-weight);
+      const ax=p.x-g.box.left-center.x, ay=p.y-g.box.top-center.y;
+      const cos=Math.cos(angle), sin=Math.sin(angle);
+      // Guide the exact material point in the hand, then solve for the image
+      // center at the current rotation. Blending centers swings long bones wide.
+      const contactX=this.held.x-g.box.left+(p.x-this.held.x)*weight;
+      const contactY=this.held.y-g.box.top+(p.y-3-this.held.y)*weight;
+      return {x:contactX-ax*cos+ay*sin,y:contactY-ax*sin-ay*cos,angle};
+    }
+    paintSprite(s,g,pose,shadow,alpha=1) {
+      const c=this.context;
+      c.save();
+      c.globalAlpha=alpha;
+      c.translate(pose.x,pose.y); c.rotate(pose.angle);
+      if (shadow) {
+        c.shadowColor='rgba(42,54,43,.28)'; c.shadowBlur=5; c.shadowOffsetY=2;
+      }
+      c.drawImage(s.canvas,-s.w*g.scale/2,-s.h*g.scale/2,s.w*g.scale,s.h*g.scale);
+      c.restore();
+    }
+    releaseMotion(id,seat) {
+      if (!this.held) return;
+      const g=this.descriptor(), sprite=this.sheet().get(id);
+      this.motion={id,seat,from:this.freePose(id,g,sprite,this.weight),time:performance.now()};
+    }
+    highlight(sprite) {
+      if (!sprite.highlight) {
+        const {width,height}=sprite.canvas, mask=makeCanvas(width,height);
+        const c=mask.getContext('2d');
+        c.drawImage(sprite.canvas,0,0);
+        c.globalCompositeOperation='source-in';c.fillStyle='#4b9276';c.fillRect(0,0,width,height);
+        sprite.highlight=mask;
+      }
+      return sprite.highlight;
     }
     draw() {
       const g = this.descriptor(), {box,scale} = g, c = this.context, dpr = Math.min(2,devicePixelRatio||1);
@@ -1308,27 +1755,38 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       if (this.canvas.width!==w || this.canvas.height!==h) { this.canvas.width=w; this.canvas.height=h; }
       c.setTransform(dpr,0,0,dpr,0,0);
       c.clearRect(0,0,box.width,box.height);
+      const now=performance.now(), dt=this.tick?Math.min(.07,(now-this.tick)/1000):1/60;
+      this.tick=now;
       const sprites = this.sheet(), sorted = [...sprites].sort((a,b)=>a[1].depth-b[1].depth);
+      // The target itself lights up, following horns, shafts and articular surfaces.
       for (const [id,s] of sorted) {
-        const part = this.parts.get(id);
+        if (this.motion?.seat && this.motion.id===id) continue;
+        const part=this.parts.get(id), x=g.x+s.x*scale,y=g.y-s.y*scale;
         c.globalAlpha = part.fixed || this.placed.has(id) ? 1 : .38;
-        c.drawImage(s.canvas,g.x+s.x*scale,g.y-s.y*scale,s.w*scale,s.h*scale);
+        c.drawImage(s.canvas,x,y,s.w*scale,s.h*scale);
+        if (id===this.selected && (this.hints || this.weight>.02)) {
+          c.globalAlpha=Math.max(this.hints ? .32 : 0,this.weight*.42);
+          c.drawImage(this.highlight(s),x,y,s.w*scale,s.h*scale);
+        }
       }
       c.globalAlpha = 1;
-      if (!this.selected) return;
-      const t = this.targetScreen(this.selected), u=t.x-box.left, v=t.y-box.top;
-      if (this.hints || this.held?.near) {
-        c.save(); c.strokeStyle='#47806e'; c.lineWidth=1.5; c.setLineDash(this.held?.near?[]:[3,4]);
-        c.beginPath(); c.arc(u,v,this.held?.near?13:18,0,TAU); c.stroke(); c.restore();
+      if (this.motion) {
+        const m=this.motion,s=sprites.get(m.id), dest=this.spriteCenter(s,g), a=m.from;
+        const t=clamp((now-m.time)/(m.seat?165:105),0,1);
+        const k=1-(1-t)**3;
+        const pose=m.seat?{x:a.x+(dest.x-a.x)*k,y:a.y+(dest.y-a.y)*k,angle:a.angle*(1-k)}:
+          {x:a.x,y:a.y-4*k,angle:a.angle};
+        this.paintSprite(s,g,pose,m.seat&&t<.6,m.seat?1:1-k);
+        if (t===1) this.motion=null;
+        this.invalidate();
       }
-      if (!this.held) return;
-      const s = sprites.get(this.selected), tx=this.held.near?u:this.held.x-box.left, ty=this.held.near?v:this.held.y-box.top;
-      const targetAngle = this.held.near ? 0 : -.65;
-      this.angle += (targetAngle-this.angle)*.23;
-      c.save(); c.translate(tx,ty); c.rotate(this.angle); c.shadowColor='rgba(43,57,46,.24)'; c.shadowBlur=5; c.shadowOffsetY=3;
-      c.drawImage(s.canvas,g.x+s.x*scale-u,g.y-s.y*scale-v,s.w*scale,s.h*scale);
-      c.restore();
-      if (Math.abs(targetAngle-this.angle)>.003) this.invalidate();
+      if (!this.selected || !this.held) return;
+      const target=this.held.strength;
+      this.weight+=(target-this.weight)*(1-Math.exp(-18*dt));
+      if (Math.abs(target-this.weight)<.001) this.weight=target;
+      const sprite=sprites.get(this.selected);
+      this.paintSprite(sprite,g,this.freePose(this.selected,g,sprite,this.weight),true);
+      if (this.weight!==target) this.invalidate();
     }
   }
   window.FlatBoneWorkbench = FlatBoneWorkbench;
@@ -1399,6 +1857,46 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
     }
   }
 
+  // Keep the piece visible on its way from the tray to the 3D viewport.
+  function carryFromTray(card, event) {
+    const photo = card.querySelector('img');
+    if (!photo.currentSrc) return;
+    const box = photo.getBoundingClientRect();
+    const startsOnPhoto = event.clientY >= box.top && event.clientY <= box.bottom;
+    const startX = startsOnPhoto ? box.left : event.clientX - box.width / 2;
+    const startY = startsOnPhoto ? box.top : event.clientY - box.height / 2;
+    const carried = photo.cloneNode();
+    carried.className = 'carried-thumb';
+    carried.style.width = box.width + 'px';
+    carried.style.height = box.height + 'px';
+    carried.hidden = true;
+    carried.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(carried);
+    const events = new AbortController();
+    const options = {signal: events.signal};
+    const finish = up => {
+      if (up.pointerId != null && up.pointerId !== event.pointerId) return;
+      events.abort();
+      carried.remove();
+      card.classList.remove('carrying');
+    };
+    window.addEventListener('pointermove', move => {
+      if (move.pointerId !== event.pointerId) return;
+      const dx = move.clientX - event.clientX, dy = move.clientY - event.clientY;
+      if (!card.classList.contains('carrying') && Math.hypot(dx,dy) < 4) return;
+      card.classList.add('carrying');
+      const view = stage.getBoundingClientRect();
+      carried.hidden = move.clientX >= view.left && move.clientX <= view.right &&
+                       move.clientY >= view.top && move.clientY <= view.bottom;
+      if (!carried.hidden) carried.style.transform = 'translate(' + (startX+dx) + 'px,' + (startY+dy) + 'px)';
+    }, {...options, passive:true});
+    window.addEventListener('pointerup', finish, options);
+    window.addEventListener('pointercancel', finish, options);
+    window.addEventListener('blur', finish, options);
+    window.addEventListener('keydown', key => { if (key.key === 'Escape') finish(key); }, options);
+    window.addEventListener('hashchange', finish, options);
+  }
+
   function buildCards() {
     const fragment = document.createDocumentFragment();
     for (const piece of pieces) {
@@ -1416,6 +1914,7 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
       card.addEventListener('pointerdown', event => {
         if (event.button !== 0 || !event.isPrimary) return;
         primeSound();
+        carryFromTray(card, event);
         bench.beginDrag(piece.id, event);
       });
       card.addEventListener('click', event => {
@@ -1511,19 +2010,19 @@ window.OSTEO_MODELS.upper={"parts":[{"id":"cervical","name":"颈椎组","english
     stage.parentElement.dataset.phase = state.phase;
 
     const meta = stages[active];
-    let headline = '选择一块骨骼', detail = '从骨件盘拖到模型上，靠近对应位置后松手。';
+    let headline = '选择一块骨骼', detail = '按住骨件，沿着骨架上对应的轮廓放进去。';
     let name = meta.start, info = meta.cue;
     if (selected) {
       headline = '寻找' + selected.label + '的位置';
-      detail = '将骨件移向对应位置，观察它何时转正。';
+      detail = '把手里这段骨头贴近它的位置，观察整块骨件转正。';
       name = selected.label; info = selected.cue;
     }
     if (state.phase === 'wrong') {
-      headline = '位置还差一点'; detail = '看看形状和左右侧，再试一次。';
+      headline = '位置还差一点'; detail = '看看抓住的部位和左右侧；轮廓被挡住时，可以转到另一面。';
     } else if (state.phase === 'aligned') {
       headline = '已对准，松手归位'; detail = '也可以移开骨件，重新比较位置。';
     } else if (state.phase === 'selected' && selected) {
-      detail = '点击对应位置放下，或用“查看关节”放大观察。';
+      detail = '点击对应的骨骼轮廓放下，或点“查看关节”放大观察。';
     } else if (state.phase === 'placed' && last) {
       headline = last.label + '已归位'; detail = '继续拿取下一块骨骼。';
       name = last.label; info = last.fact;

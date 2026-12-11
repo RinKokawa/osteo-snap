@@ -3,7 +3,7 @@
   'use strict';
   const T = window.THREE;
   const UP = new T.Vector3(0, 1, 0);
-  const UNIT = new T.Quaternion();
+  const HOME_POSE = new T.Quaternion();
   const clamp = T.MathUtils.clamp;
   const V = (x, y, z) => new T.Vector3(x, y, z);
 
@@ -80,9 +80,7 @@
       lights(this.scene);
       this.ghostMat = new T.MeshStandardMaterial({color: 0x728178, roughness: 0.95, transparent: true, opacity: 0.34, depthWrite: false, side: T.FrontSide, vertexColors:true});
       this.boneMat = new T.MeshStandardMaterial({color: 0xd8c9ad, roughness: 0.78, metalness: 0, vertexColors: true});
-      this.previewMat = this.boneMat.clone();
-      this.previewMat.color.setHex(0xd5cbb0);
-      this.previewMat.emissive.setHex(0x1f2b1b);
+
       this.sceneBounds = new T.Box3();
       this.ghosts = [];
       for (const part of model.parts) this.addPart(part);
@@ -99,13 +97,30 @@
       this.plane = new T.Plane();
       this.normal = V();
       this.panVector = V();
-      this.aimPosition = V();
       this.aimRotation = new T.Quaternion();
       this.looseRotation = new T.Quaternion();
-      this.partsInMotion = new Set();
-      this.sockets = this.makeSocketIndicator();
+      this.partsInMotion = new Map();
+      this.fit = new window.OsteoFit(model.parts);
+      this.fitProject = (x, y, z) => {
+        const p = this.screenVector.set(x,y,z).project(this.camera), b = this.fitRect;
+        return {x:b.left+(p.x+1)*b.width*.5, y:b.top+(1-p.y)*b.height*.5, z:-p.z};
+      };
+      this.screenVector = V();
+      this.gripWorld = V();
+      this.currentGrip = V();
+      this.pointerWorld = V();
+      this.rotatedGrip = V();
+      this.seatHover = V();
+      this.frameTarget = V();
+      this.gripLocked = false;
+      this.pull = 0;
+      this.snapFit = {strength:0,ready:false};
+      this.guideMat = this.ghostMat.clone();
+      this.guideColor = new T.Color(0x418776);
+      this.guidePart = null;
+      this.photoFrames = new Map();
       this.contactShadow = this.makeShadow();
-      this.scene.add(this.sockets, this.contactShadow);
+      this.scene.add(this.contactShadow);
       this.hint = false;
       this.gesture = null;
       this.touches = new Map();
@@ -146,19 +161,6 @@
       this.pieces.set(data.id, part);
     }
 
-    makeSocketIndicator() {
-      const group = new T.Group();
-      const ringMesh = (inner, outer, color, opacity) => {
-        const material = new T.MeshBasicMaterial({color, opacity, transparent:true, side:T.DoubleSide, depthTest:false, depthWrite:false});
-        const mesh = new T.Mesh(new T.RingGeometry(inner, outer, 64), material);
-        mesh.renderOrder = 8; group.add(mesh); return mesh;
-      };
-      this.ringHalo = ringMesh(.83, 1.10, 0xfbf8dc, .75);
-      this.ringLine = ringMesh(.90, 1.00, 0x337563, .95);
-      this.ringDot = ringMesh(0,.13,0x397868,.9);
-      group.visible=false; return group;
-    }
-
     makeShadow() {
       const c=document.createElement('canvas');c.width=128;c.height=128;
       const cx=c.getContext('2d'); const grad=cx.createRadialGradient(64,64,1,64,64,62);
@@ -192,7 +194,7 @@
       this.contactShadow.quaternion.copy(this.camera.quaternion);
       this.contactShadow.scale.set(this.size.x*1.28,this.sceneHeight*.028,1);
       this.dirty=true;
-      this.updateSocket();
+      this.updateGuide();
     }
     resetView() {
       this.yaw=0;this.pitch=.015;this.zoom=1;this.pivot.copy(this.center);
@@ -244,12 +246,12 @@
       this.pivot.add(this.panVector).clamp(this.panBounds.min, this.panBounds.max);
       this.updateCamera();
     }
-    setHints(on) {this.hint=!!on;this.updateSocket();}
+    setHints(on) {this.hint=!!on;this.updateGuide();}
     setHint(on) {this.setHints(on);}
     setState(phase, id=this.state.selected, lastId=this.state.lastId) {
       if (phase===this.state.phase && id===this.state.selected && lastId===this.state.lastId) return;
       this.state={phase,selected:id,placed:[...this.placed],lastId};
-      this.updateSocket();this.onChange({...this.state,placed:[...this.placed]});this.dirty=true;
+      this.updateGuide();this.onChange({...this.state,placed:[...this.placed]});this.dirty=true;
     }
     targetScreen(id, b=this.canvas.getBoundingClientRect()) {
       const part=this.pieces.get(id); if (!part) return null;
@@ -257,35 +259,40 @@
       return {x:b.left+(p.x+1)*b.width/2,y:b.top+(1-p.y)*b.height/2};
     }
     getTargetScreen(id) {return this.targetScreen(id);}
-    updateSocket() {
-      if (!this.sockets||!this.camera) return;
+    updateGuide() {
+      if (!this.guideMat) return;
       const selected=this.pieces.get(this.state.selected);
-      const aligned=this.state.phase==='aligned';
-      const flash=this.flashEnd>performance.now();
-      const part=selected||(flash?this.pieces.get(this.state.lastId):null);
-      this.sockets.visible=!!(part && (this.hint||aligned||flash));
-      if (this.sockets.visible) {
-        this.sockets.position.copy(part.anchor);this.sockets.quaternion.copy(this.camera.quaternion);
-        this.sockets.scale.setScalar((this.camera.top-this.camera.bottom)*(aligned?.016:.013));
-        this.ringDot.visible=!aligned&&!flash;
+      if(this.guidePart?.ghost && this.guidePart!==selected) this.guidePart.ghost.material=this.ghostMat;
+      this.guidePart=selected;
+      if (selected?.ghost) {
+        const glow=Math.max(this.hint ? .65 : 0, this.isFloating ? this.pull : 0);
+        this.guideMat.color.copy(this.ghostMat.color).lerp(this.guideColor,glow);
+        this.guideMat.opacity=this.ghostMat.opacity+glow*.24;
+        selected.ghost.material=glow>.001?this.guideMat:this.ghostMat;
       }
       this.dirty=true;
     }
     select(id) {
       const part=this.pieces.get(id);if (!part||part.fixed||this.placed.has(id)) return false;
-      this.hideHeld();this.keyboardPoint=null;this.flashEnd=0;
+      this.hideHeld();this.keyboardPoint=null;
+      this.stopReturn(part);
+      this.gripLocked=false;
+      // Text or empty thumbnail space has no physical pickup point. Carry it
+      // from the middle until the surface under the pointer tells us where it fits.
+      part.geometry.boundingBox.getCenter(this.currentGrip);
+      this.pull=0;this.snapFit={strength:0,ready:false};
       this.setState('selected',id,null);return true;
     }
     hideHeld() {
       const old=this.pieces.get(this.state.selected);
       if (old&&!this.placed.has(old.id)) {old.mesh.visible=false;old.mesh.material=this.boneMat;}
-      this.isFloating=false;this.dirty=true;
+      this.isFloating=false;this.pull=0;this.snapFit={strength:0,ready:false};this.updateGuide();this.dirty=true;
     }
     cancel() {
       this.gesture=null;this.keyboardPoint=null;this.hideHeld();this.setState(this.placed.size===this.ghosts.length?'complete':'idle',null,null);
     }
     restorePlaced(ids = []) {
-      this.gesture=null;this.touches.clear();this.keyboardPoint=null;this.flashEnd=0;
+      this.gesture=null;this.touches.clear();this.keyboardPoint=null;this.pull=0;this.snapFit={strength:0,ready:false};
       this.isFloating=false;this.partsInMotion.clear();this.placed.clear();
       for (const id of ids) {
         const piece=this.pieces.get(id);
@@ -301,7 +308,7 @@
       }
       this.state={phase:this.placed.size===this.ghosts.length?'complete':'idle',
         selected:null, placed:[...this.placed], lastId:null};
-      this.updateSocket();this.onChange(this.state);this.dirty=true;
+      this.updateGuide();this.onChange(this.state);this.dirty=true;
     }
     reset() {this.restorePlaced([]);}
     restart() {this.reset();}
@@ -312,64 +319,128 @@
       this.pointer.set((x-b.left)/b.width*2-1,1-(y-b.top)/b.height*2);
       this.ray.setFromCamera(this.pointer,this.camera);
     }
-    hitGhost(x,y) {
+    syncFitView() {
+      this.fitRect=this.canvas.getBoundingClientRect();
+      this.fit.setView(this.fitProject,this.fitRect);
+    }
+    surfacePoint(id,x,y) {
+      const part=this.pieces.get(id);
+      if (!part?.ghost) return null;
       this.makeRay(x,y);
-      const hit=this.ray.intersectObjects(this.ghosts.filter(o=>o.visible),false);
-      return hit.length?hit[0].object.userData.boneId:null;
+      const hit=this.ray.intersectObject(part.ghost,false)[0];
+      return hit ? hit.point.sub(part.anchor) : null;
     }
-    loosePose(part) {
-      const side=part.id.endsWith('R')?-1:1;
-      const screenTurn=new T.Quaternion().setFromAxisAngle(V(0,0,1).applyQuaternion(this.camera.quaternion),side*.49);
-      const twist=new T.Quaternion().setFromAxisAngle(UP,side*.42);
-      return screenTurn.multiply(twist);
+    gripFromCard(part,e) {
+      const img=e.currentTarget?.querySelector?.('.thumb img');
+      if(!img) return null;
+      const b=img.getBoundingClientRect();
+      // CSS object-fit:contain letterboxes the photograph on compact cards.
+      const scale=Math.min(b.width/276,b.height/164);
+      if(scale<=0)return null;
+      const u=(e.clientX-b.left-(b.width-276*scale)/2)/(276*scale);
+      const v=(e.clientY-b.top-(b.height-164*scale)/2)/(164*scale);
+      return this.thumbnailPoint(part.id,u,v);
     }
-    moveHeld(x,y,allowTapHit=false) {
-      const part=this.pieces.get(this.state.selected);if(!part) return;
-      const inside=this.nearStage(x,y);
-      if(!inside){part.mesh.visible=false;this.isFloating=false;this.setState('dragging');return;}
-      const stage=this.canvas.getBoundingClientRect(), screen=this.targetScreen(part.id,stage);
-      const screenDist=Math.hypot(x-screen.x,y-screen.y);
-      const radius=clamp(stage.height*.039,14,31)*(part.id.startsWith('patella')?.78:1);
-      // Two knee landmarks can be only a few pixels apart. Reject the core of a
-      // distinguishable neighboring socket before applying the wider ease-in radius.
-      let anotherSocket=false;
-      if(screenDist>1.3){
-        for(const other of this.pieces.values()){
-          if(other.fixed||other===part)continue;
-          const q=this.targetScreen(other.id,stage), gap=Math.hypot(q.x-screen.x,q.y-screen.y);
-          if(gap<2.5)continue;
-          const d=Math.hypot(x-q.x,y-q.y);
-          if(d<Math.min(10,gap*.41) && d+1.2<screenDist){anotherSocket=true;break;}
-        }
+    thumbnailPoint(id,u,v) {
+      if(u<0||u>1||v<0||v>1)return null;
+      const part=this.pieces.get(id);
+      if(!part)return null;
+      const {bone,cam}=this.photoFrame(part);
+      this.ray.setFromCamera(this.pointer.set(u*2-1,1-v*2),cam);
+      const hit=this.ray.intersectObject(bone,false)[0];
+      return hit ? bone.worldToLocal(hit.point) : null;
+    }
+    setLoosePose(part) {
+      // Bring the very same view of the bone out of the photograph. This avoids
+      // flipping the shaft when its thumbnail crosses the edge of the workbench.
+      const photo=this.photoFrame(part);
+      this.looseRotation.copy(this.camera.quaternion).multiply(photo.group.quaternion);
+    }
+    stopReturn(part) {
+      if(this.partsInMotion.get(part)?.returning){
+        this.partsInMotion.delete(part);
+        part.mesh.visible=false;
+        part.mesh.material=this.boneMat;
       }
-      // Taps identify the rendered outline. While carrying a piece, its joint
-      // remains under the pointer, so contour assistance stays near that joint.
-      const contourEligible = allowTapHit || screenDist < radius * 2;
-      const near=!anotherSocket && (screenDist<radius*(this.state.phase==='aligned'?1.18:1)
-        || (contourEligible && this.hitGhost(x,y)===part.id));
-      this.makeRay(x,y);this.camera.getWorldDirection(this.normal);
-      this.plane.setFromNormalAndCoplanarPoint(this.normal,part.anchor);
-      this.ray.ray.intersectPlane(this.plane,this.aimPosition);
-      this.looseRotation.copy(this.loosePose(part));
-      if(!this.isFloating){part.mesh.position.copy(this.aimPosition);part.mesh.quaternion.copy(this.looseRotation);}
-      this.isFloating=true;part.mesh.visible=true;
-      if(near){
-        this.aimPosition.copy(part.anchor).addScaledVector(this.normal,-(this.camera.top-this.camera.bottom)*.009);
-        this.aimRotation.identity();part.mesh.material=this.previewMat;
-      }else{
-        this.aimPosition.addScaledVector(this.normal,-(this.camera.top-this.camera.bottom)*.025);
-        this.aimRotation.copy(this.looseRotation);part.mesh.material=this.boneMat;
+    }
+    moveHeld(x,y) {
+      const part=this.pieces.get(this.state.selected);
+      if(!part)return;
+      if(!this.nearStage(x,y)){
+        this.hideHeld();this.setState('dragging');return;
       }
-      this.setState(near?'aligned':'dragging');this.dirty=true;
+      this.syncFitView();
+      this.gripWorld.copy(part.anchor).add(this.currentGrip);
+      const sample=this.fit.sample(part.id,x,y,{
+        wasReady:this.isFloating && this.snapFit.ready,
+        grip:this.gripLocked?this.gripWorld.toArray():null,
+        touch:this.lastPointerType==='touch'
+      });
+      this.snapFit=sample;
+      this.makeRay(x,y);
+      this.camera.getWorldDirection(this.normal);
+      this.plane.setFromNormalAndCoplanarPoint(this.normal,this.gripWorld);
+      this.ray.ray.intersectPlane(this.plane,this.pointerWorld);
+      this.stopReturn(part);
+      this.setLoosePose(part);
+      if(!this.isFloating){
+        this.pull=0;
+        part.mesh.quaternion.copy(this.looseRotation);
+      }
+      this.isFloating=true;
+      part.mesh.visible=true;
+      this.setState(sample.ready?'aligned':'dragging');
+      this.poseHeld(part,0);
+      this.dirty=true;
+    }
+    poseHeld(part,dt) {
+      const response=1-Math.exp(-20*dt);
+      this.pull+=(this.snapFit.strength-this.pull)*response;
+      if(Math.abs(this.pull-this.snapFit.strength)<.001)this.pull=this.snapFit.strength;
+      this.aimRotation.copy(this.looseRotation).slerp(HOME_POSE,this.pull);
+      part.mesh.quaternion.copy(this.aimRotation);
+      // Transform the grabbed vertex using the current rotation before solving
+      // the origin. Away from a match that surface point stays under the finger.
+      this.rotatedGrip.copy(this.currentGrip).applyQuaternion(part.mesh.quaternion);
+      const frameHeight=this.camera.top-this.camera.bottom;
+      this.frameTarget.copy(this.pointerWorld).addScaledVector(this.normal,-frameHeight*.016);
+      const unitsPerPx=frameHeight/Math.max(1,this.fitRect.height);
+      const sizePx=2*part.geometry.boundingSphere.radius/unitsPerPx;
+      const liftPx=clamp(sizePx*.025,2,4);
+      this.seatHover.set(.35*liftPx*unitsPerPx,liftPx*unitsPerPx,frameHeight*.007)
+        .applyQuaternion(this.camera.quaternion).add(part.anchor).add(this.currentGrip);
+      // Interpolate the contact, not the mesh origin: rotating a long shaft
+      // around its center while also attracting its origin would overshoot.
+      part.mesh.position.copy(this.frameTarget).lerp(this.seatHover,this.pull).sub(this.rotatedGrip);
+      this.updateGuide();
     }
     commit() {
-      const id=this.state.selected,p=this.pieces.get(id);if(!p)return;
+      const id=this.state.selected,p=this.pieces.get(id);
+      if(!p)return;
       this.keyboardPoint=null;
-      if(this.state.phase!=='aligned'){
-        this.hideHeld(); this.setState('wrong',id,id);return;
+      if(!this.isFloating||!this.snapFit.ready){
+        const visible=this.isFloating && p.mesh.visible;
+        this.hideHeld();
+        if(visible){
+          // A slight retreat toward the tray makes a rejected drop legible
+          // without flying across the specimen or delaying the next attempt.
+          const units=(this.camera.top-this.camera.bottom)/Math.max(1,this.fitRect.height);
+          const worldDirection=V(this.trayPickup?.x>this.fitRect.left+this.fitRect.width/2?10:-10,4,0)
+            .multiplyScalar(units).applyQuaternion(this.camera.quaternion);
+          if(!p.returnMat){
+            p.returnMat=this.boneMat.clone();
+            p.returnMat.transparent=true;p.returnMat.depthWrite=false;
+          }
+          p.returnMat.opacity=1;p.mesh.material=p.returnMat;p.mesh.visible=true;
+          this.partsInMotion.set(p,{returning:true,start:performance.now(),
+            at:p.mesh.position.clone(),to:p.mesh.position.clone().add(worldDirection)});
+        }
+        this.setState('wrong',id,id);return;
       }
+      // Snapshot the pose actually visible at release. A quick drop still seats
+      // smoothly, while a held preview finishes with just the small insertion.
+      this.partsInMotion.set(p,{start:performance.now(),at:p.mesh.position.clone(),rot:p.mesh.quaternion.clone()});
       this.isFloating=false;this.placed.add(id);p.ghost.visible=false;p.mesh.visible=true;p.mesh.material=this.boneMat;
-      this.partsInMotion.add(p);this.flashEnd=performance.now()+440;
       this.setState(this.placed.size===this.ghosts.length?'complete':'placed',null,id);
     }
     capture(element,id) {
@@ -377,11 +448,19 @@
     }
     beginDrag(id,e) {
       if(e.button!==undefined && e.button!==0)return;
+      const part=this.pieces.get(id);
+      if(!part || part.fixed || this.placed.has(id))return;
+      // Publishing selection can resize a card; sample its current image first.
+      const contact=this.gripFromCard(part,e);
+      this.trayPickup={x:e.clientX,y:e.clientY};
       if(!this.select(id))return;
+      this.lastPointerType=e.pointerType;
+      if(contact){this.currentGrip.copy(contact);this.gripLocked=true;}
       e.preventDefault();this.capture(e.currentTarget||e.target,e.pointerId);
       this.gesture={mode:'card',pid:e.pointerId,x:e.clientX,y:e.clientY,moved:false};
     }
     startCanvas(e) {
+      this.lastPointerType=e.pointerType;
       if(e.pointerType==='touch')this.touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
       this.capture(this.canvas,e.pointerId);
       if(this.touches.size===2){
@@ -393,18 +472,27 @@
       e.preventDefault();
       const pan = e.shiftKey || e.button===1;
       const held=this.state.selected && e.button===0 && !pan;
-      const screen=held?this.targetScreen(this.state.selected):null;
-      const nearTarget=screen && Math.hypot(e.clientX-screen.x,e.clientY-screen.y)<35;
-      const mode=pan?'pan':(held?(nearTarget||this.hitGhost(e.clientX,e.clientY)?'stage':'maybeOrbit'):'orbit');
+      if(held)this.syncFitView();
+      const touched=held?this.fit.pick(e.clientX,e.clientY):null;
+      const sample=held?this.fit.sample(this.state.selected,e.clientX,e.clientY,{touch:e.pointerType==='touch'}):null;
+      const mode=pan?'pan':(held?(touched||sample?.ready?'stage':'maybeOrbit'):'orbit');
+      if(held){
+        this.gripLocked=false;
+        // Tap-to-carry does not impose the original tray grip on a new touch.
+        if(sample?.contact && sample.strength>0){
+          this.currentGrip.fromArray(sample.contact).sub(this.pieces.get(this.state.selected).anchor);
+        }
+      }
       this.gesture={mode,pid:e.pointerId,x:e.clientX,y:e.clientY,lastX:e.clientX,lastY:e.clientY,moved:false};
-      if(held){this.keyboardPoint=null;this.moveHeld(e.clientX,e.clientY,true);}
+      if(held){this.keyboardPoint=null;this.moveHeld(e.clientX,e.clientY);}
     }
     movePointer(e) {
+      this.lastPointerType=e.pointerType;
       if(this.touches.has(e.pointerId)) this.touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
       const g=this.gesture;
       if(!g){
         if(e.pointerType==='mouse' && e.buttons===0 && this.state.selected && !this.keyboardPoint){
-          if(this.nearStage(e.clientX,e.clientY))this.moveHeld(e.clientX,e.clientY,true);
+          if(this.nearStage(e.clientX,e.clientY))this.moveHeld(e.clientX,e.clientY);
           else if(this.isFloating){this.hideHeld();this.setState('selected');}
         }
         return;
@@ -423,7 +511,7 @@
       }else if(g.mode==='orbit'){
         if(g.moved){this.yaw-=(e.clientX-g.lastX)*.008;this.pitch=clamp(this.pitch+(e.clientY-g.lastY)*.006,-1.10,1.10);this.updateCamera();this.onView('自由视角');}
         g.lastX=e.clientX;g.lastY=e.clientY;
-      }else if(g.moved||g.mode==='stage')this.moveHeld(e.clientX,e.clientY,g.mode==='stage'&&!g.moved);
+      }else if(g.moved||g.mode==='stage')this.moveHeld(e.clientX,e.clientY);
     }
     endPointer(e,canceled) {
       this.touches.delete(e.pointerId);this.eventCapture.delete(e.pointerId);
@@ -433,8 +521,8 @@
       this.gesture=null;
       if(g.mode==='orbit'||g.mode==='pan')return;
       if(canceled){this.hideHeld();this.setState('selected');return;}
-      if(g.mode==='card'&&!g.moved){this.setState('selected');return;}
-      this.moveHeld(e.clientX,e.clientY,g.mode==='stage'&&!g.moved);this.commit();
+      if(g.mode==='card'&&!g.moved){this.gripLocked=false;this.setState('selected');return;}
+      this.moveHeld(e.clientX,e.clientY);this.commit();
     }
     keyboard(e) {
       if(e.defaultPrevented||e.altKey||e.metaKey||e.ctrlKey||document.querySelector('dialog[open], [role="dialog"]:not([hidden])'))return;
@@ -480,7 +568,8 @@
       for(const [id,element] of this.eventCapture || []) {
         if(element.hasPointerCapture(id))element.releasePointerCapture(id);
       }
-      const materials = new Set([this.boneMat,this.previewMat,this.ghostMat,this.photoMat]);
+      const materials = new Set([this.boneMat,this.ghostMat,this.guideMat,this.photoMat]);
+      for(const part of this.pieces?.values()||[])if(part.returnMat)materials.add(part.returnMat);
       const geometries = new Set();
       this.scene?.traverse(object=>{
         if(object.geometry)geometries.add(object.geometry);
@@ -490,7 +579,7 @@
       for(const m of materials){m?.map?.dispose();m?.dispose();}
       this.photoTarget?.dispose();
       this.scene?.clear();this.photoScene?.clear();this.pieces?.clear();
-      this.photoCache?.clear();this.partsInMotion?.clear();this.eventCapture?.clear();
+      this.photoCache?.clear();this.photoFrames?.clear();this.partsInMotion?.clear();this.eventCapture?.clear();
       if(this.photoReader){this.photoReader.width=0;this.photoReader.height=0;}
       if(this.renderer){this.renderer.dispose();this.renderer.forceContextLoss();}
     }
@@ -498,24 +587,47 @@
       if(this.stopped)return;
       const dt=Math.min(.06,(now-this.lastTick)/1000);this.lastTick=now;
       const selected=this.pieces.get(this.state.selected);
-      if(this.isFloating&&selected){
-        const aligned=this.state.phase==='aligned';
-        selected.mesh.position.lerp(this.aimPosition,1-Math.exp(-(aligned?17:37)*dt));
-        selected.mesh.quaternion.slerp(this.aimRotation,1-Math.exp(-(aligned?13:16)*dt));
+      if(this.isFloating && selected && this.pull!==this.snapFit.strength){
+        this.poseHeld(selected,dt);
+      }
+      for(const [part,insert] of this.partsInMotion){
+        if(insert.returning){
+          const t=clamp((now-insert.start)/115,0,1);
+          part.mesh.position.lerpVectors(insert.at,insert.to,t);
+          part.returnMat.opacity=(1-t)*(1-t);
+          if(t===1)this.stopReturn(part);
+          this.dirty=true;
+          continue;
+        }
+        const t=clamp((now-insert.start)/125,0,1);
+        const ease=1-Math.pow(1-t,3);
+        part.mesh.position.copy(insert.at).lerp(part.anchor,ease);
+        part.mesh.quaternion.copy(insert.rot).slerp(HOME_POSE,ease);
+        if(t===1)this.partsInMotion.delete(part);
         this.dirty=true;
       }
-      for(const part of this.partsInMotion){
-        const blend=1-Math.exp(-23*dt);
-        part.mesh.position.lerp(part.anchor,blend);part.mesh.quaternion.slerp(UNIT,blend);this.dirty=true;
-        if(part.mesh.position.distanceTo(part.anchor)<this.sceneHeight*.0003&&part.mesh.quaternion.angleTo(UNIT)<.008){part.mesh.position.copy(part.anchor);part.mesh.quaternion.identity();this.partsInMotion.delete(part);}
-      }
-      if(this.flashEnd){
-        const remaining=this.flashEnd-now;
-        if(remaining<=0){this.flashEnd=0;this.updateSocket();}
-        else if(!selected){this.sockets.scale.setScalar((this.camera.top-this.camera.bottom)*(.013+(1-remaining/440)*.022));this.ringLine.material.opacity=remaining/440;this.ringHalo.material.opacity=.6*remaining/440;this.dirty=true;}
-      }else if(this.ringLine.material.opacity!==.95){this.ringLine.material.opacity=.95;this.ringHalo.material.opacity=.75;}
       if(this.dirty){this.renderer.render(this.scene,this.camera);this.dirty=false;}
       this.request=requestAnimationFrame(this.drawFrame);
+    }
+    photoFrame(part) {
+      const cached=this.photoFrames.get(part.id);
+      if(cached)return cached;
+      const id=part.id;
+      const group=new T.Group();const bone=new T.Mesh(part.geometry,this.boneMat);
+      const localCentre=part.geometry.boundingBox.getCenter(V());bone.position.copy(localCentre).multiplyScalar(-1);group.add(bone);
+      const side=part.id.endsWith('R')?-1:1;
+      const dims=part.geometry.boundingBox.getSize(V());
+      const elongated=dims.y>Math.max(dims.x,dims.z)*1.8 && !/spine|rib|stern|sacr/i.test(id);
+      if(elongated)group.rotation.set(.08,.40*side,-.95*side);
+      else group.rotation.set(-.08,.24*side,-.08*side);
+      group.updateMatrixWorld(true);
+      const bounds=new T.Box3().setFromObject(group,true),size=bounds.getSize(V()),center=bounds.getCenter(V());
+      const aspect=276/164, h=Math.max(size.y,size.x/aspect)*1.13;
+      const cam=new T.OrthographicCamera(-h*aspect*.5,h*aspect*.5,h*.5,-h*.5,.0001,5);
+      cam.position.copy(center).add(V(0,0,1));cam.lookAt(center);cam.updateProjectionMatrix();cam.updateMatrixWorld(true);
+      const frame={group,bone,cam};
+      this.photoFrames.set(id,frame);
+      return frame;
     }
     thumbnail(id) {
       const part=this.pieces.get(id);if(!part)return '';
@@ -534,18 +646,9 @@
         this.photoPixels=new Uint8Array(276*164*4);
         this.photoImage=this.photoContext.createImageData(276,164);
       }
-      const group=new T.Group();const bone=new T.Mesh(part.geometry,this.photoMat);
-      const localCentre=part.geometry.boundingBox.getCenter(V());bone.position.copy(localCentre).multiplyScalar(-1);group.add(bone);
-      const side=part.id.endsWith('R')?-1:1;
-      const dims=part.geometry.boundingBox.getSize(V());
-      const elongated=dims.y>Math.max(dims.x,dims.z)*1.8 && !/spine|rib|stern|sacr/i.test(id);
-      if(elongated)group.rotation.set(.08,.40*side,-.95*side);
-      else group.rotation.set(-.08,.24*side,-.08*side);
-      this.photoScene.add(group);group.updateMatrixWorld(true);
-      const bounds=new T.Box3().setFromObject(group,true),size=bounds.getSize(V()),center=bounds.getCenter(V());
-      const aspect=276/164, h=Math.max(size.y,size.x/aspect)*1.13;
-      const cam=new T.OrthographicCamera(-h*aspect*.5,h*aspect*.5,h*.5,-h*.5,.0001,5);
-      cam.position.copy(center).add(V(0,0,1));cam.lookAt(center);cam.updateProjectionMatrix();
+      const {group,bone,cam}=this.photoFrame(part);
+      bone.material=this.photoMat;
+      this.photoScene.add(group);
       const previous=this.renderer.getRenderTarget();
       try {
         this.renderer.setRenderTarget(this.photoTarget);
