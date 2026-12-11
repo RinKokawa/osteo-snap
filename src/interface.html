@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#f8f7f1">
-<title>骨骼拼装 · 下肢骨骼</title>
+<title>骨骼拼装</title>
 <style>
 :root {
   color-scheme: light;
@@ -130,6 +130,34 @@ kbd{font:inherit;white-space:nowrap}
 @media(max-height:630px) and (min-width:761px){.mast-inner{min-height:58px}.workbench{padding-top:10px}.stage-card,.tray-panel{height:clamp(430px,calc(100svh - 78px),570px)}.tray-panel{padding-top:12px}.tray-head{margin-bottom:8px}.selection-foot{margin-top:7px;padding:7px 0;min-height:39px}.stage-foot{min-height:53px;padding-top:7px;padding-bottom:7px}.bone-card{padding-top:3px;padding-bottom:4px}}
 @media(max-width:760px){#stage{top:45px}.stage-heading{top:11px}.stage-heading h2{font-size:21px;margin-bottom:1px}.stage-heading .latin{font-size:11px}.view-tag{font-size:10px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:.01ms!important}}
+.mast-primary{display:flex;align-items:center;gap:clamp(15px,2.4vw,38px);min-width:0}
+#stageNav{display:flex;align-items:center;gap:3px;padding:3px;background:#edf0e6;border:1px solid #d5ddce;border-radius:9px}
+.stage-tab{border:0;border-radius:6px;background:transparent;color:#526350;min-width:57px;padding:7px 13px;font-size:14px;line-height:1.3;white-space:nowrap}
+.stage-tab:hover{background:#e1e9da}.stage-tab[aria-pressed="true"]{background:var(--green);color:#fff;font-weight:600}
+#trayTools{display:flex;justify-content:space-between;gap:8px;align-items:center;margin:0 0 10px}
+.region-control,.tray-scroll-tools{display:flex;align-items:center;gap:6px}
+.region-control{color:var(--sub);font-size:12px}
+.region-control select{max-width:120px;padding:5px 6px;border:1px solid var(--line);border-radius:6px;background:var(--panel);font:inherit;color:var(--ink)}
+.tray-scroll-tools{margin-left:auto;gap:4px}
+.tray-scroll-tools .tool{width:30px;min-height:29px;height:29px;padding:0}
+.tray-scroll-tools .tool svg{width:15px;height:15px}
+.tool:disabled,.tool:disabled:hover{opacity:.50;cursor:default;background:transparent;border-color:var(--line)}
+#focusPartBtn{margin-left:auto;flex:none;white-space:nowrap}
+#tray{overflow-y:auto;overscroll-behavior:contain;grid-auto-rows:max(85px, calc((100% - 24px)/4));align-content:start;scrollbar-width:thin;scrollbar-color:#a8b8a2 transparent;padding:1px}
+[hidden],.bone-card[hidden]{display:none!important}
+@media(min-width:1500px){#tray{grid-auto-rows:max(95px,calc((100% - 33px)/4))}}
+@media(max-width:760px){
+  .mast-inner{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto auto;min-height:auto;gap:7px 10px;padding-top:10px;padding-bottom:9px}
+  .mast-primary{display:contents}.brand{grid-column:1;grid-row:1}.header-tools{grid-column:2;grid-row:1;justify-content:end}
+  #stageNav{grid-column:1/-1;grid-row:2;justify-self:stretch}.stage-tab{flex:1;padding:5px 8px;font-size:13px}
+  .specimen-window{height:clamp(300px,48svh,510px)}
+  #tray{flex:initial;min-height:0;max-height:158px;grid-auto-rows:75px;grid-template-columns:repeat(4,minmax(0,1fr))}
+  #trayTools{margin-bottom:6px}.region-control{font-size:11px}
+  .tray-scroll-tools .tool{width:33px;height:29px;min-height:29px}
+  #focusPartBtn{min-height:31px;padding:4px 7px;gap:4px;font-size:11px}
+  #focusPartBtn svg{width:14px;height:14px}
+  .view-tag #sideNote{display:none}
+}
 </style>
 </head>
 <body>
@@ -143,11 +171,16 @@ kbd{font:inherit;white-space:nowrap}
 <symbol id="i-tray" viewBox="0 0 24 24"><path d="m3 13 3.2-6h11.6l3.2 6v4a1.6 1.6 0 0 1-1.6 1.6H4.6A1.6 1.6 0 0 1 3 17z"/><path d="M3 13h5.2l1.4 2.2h4.8l1.4-2.2H21"/></symbol>
 <symbol id="i-hand" viewBox="0 0 24 24"><path d="M8.4 12.8V6.6a1.4 1.4 0 0 1 2.8 0v4.5-7a1.4 1.4 0 1 1 2.8 0v7-5a1.4 1.4 0 0 1 2.8 0v5.3-2.7a1.4 1.4 0 0 1 2.8 0v5.2c0 4-2 6.9-5.8 6.9h-1.5c-2 0-3.3-.9-4.6-2.5l-3.8-5.1a1.4 1.4 0 0 1 2.1-1.8l2.4 2.1"/></symbol>
 <symbol id="i-pointer" viewBox="0 0 24 24"><path d="m5 3 13 9.1-6.7.8-3.1 6.3z"/><path d="m12.7 14.2 3.1 5.5"/></symbol>
+<symbol id="i-zoom" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5M8 10.5h5m-2.5-2.5v5"/></symbol>
+<symbol id="i-up" viewBox="0 0 24 24"><path d="m6 14.5 6-6 6 6"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9.5 6 6 6-6"/></symbol>
 <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
 </svg>
 <header class="masthead">
   <div class="mast-inner">
-    <div class="brand"><span class="brand-mark" aria-hidden="true"><svg><use href="#i-bone"/></svg></span><h1>骨骼拼装</h1></div>
+    <div class="mast-primary"><div class="brand"><span class="brand-mark" aria-hidden="true"><svg><use href="#i-bone"/></svg></span><h1>骨骼拼装</h1></div>
+      <nav id="stageNav" aria-label="选择拼装范围"></nav>
+    </div>
     <div class="header-tools">
       <div class="progress-box" role="progressbar" aria-label="拼装进度" aria-valuemin="0" aria-valuemax="8" aria-valuenow="0"><span class="prog-label">已归位</span><div class="prog-track" aria-hidden="true"><div id="progressBar"></div></div><span id="progressText">0 / 8</span></div>
       <button type="button" class="tool" id="restartBtn" title="重新开始" aria-label="重新开始"><svg aria-hidden="true"><use href="#i-undo"/></svg><span>重新开始</span></button>
@@ -158,7 +191,7 @@ kbd{font:inherit;white-space:nowrap}
 <main class="workbench">
   <section class="stage-card" aria-labelledby="moduleTitle">
     <div class="specimen-window">
-      <div class="stage-heading"><h2 id="moduleTitle">下肢骨骼</h2><span class="latin" lang="la">Ossa membri inferioris</span></div>
+      <div class="stage-heading"><h2 id="moduleTitle">下肢骨骼</h2><span class="latin" id="moduleSubtitle" lang="en">Lower limb</span></div>
       <div id="stage" tabindex="0" role="region" aria-label="三维拼装台。选择骨件后可用方向键移动，回车放置，Esc 放回。"></div>
       <div class="stage-controls">
         <button type="button" class="tool" id="hintBtn" aria-label="位置提示" title="位置提示" aria-pressed="false"><svg aria-hidden="true"><use href="#i-light"/></svg><span>位置提示</span></button>
@@ -168,10 +201,15 @@ kbd{font:inherit;white-space:nowrap}
     </div>
     <div class="stage-foot"><span class="status-icon" aria-hidden="true"><svg class="ui-icon"><use href="#i-hand"/></svg></span>
       <div class="status-copy" aria-live="polite" aria-atomic="true"><p id="status">选择一块骨骼开始拼装</p><p id="hintText">拖到对应关节，等骨骼转正后松手。</p></div>
+      <button type="button" class="tool" id="focusPartBtn" disabled title="放大所选骨件的关节位置"><svg aria-hidden="true"><use href="#i-zoom"/></svg><span>查看关节</span></button>
     </div>
   </section>
   <aside class="tray-panel" aria-labelledby="trayTitle">
     <div class="tray-head"><div class="tray-title"><svg class="ui-icon" aria-hidden="true"><use href="#i-tray"/></svg><h2 id="trayTitle">骨件托盘</h2></div><span id="trayCount">8 块待装</span></div>
+    <div id="trayTools" hidden>
+      <label class="region-control" id="regionLabel" for="regionFilter">部位 <select id="regionFilter" aria-label="按部位筛选骨件"></select></label>
+      <div class="tray-scroll-tools" id="trayScrollTools" hidden><button class="tool icon-only" type="button" id="trayUp" aria-label="向上翻看骨件" title="向上翻看骨件"><svg aria-hidden="true"><use href="#i-up"/></svg></button><button class="tool icon-only" type="button" id="trayDown" aria-label="向下翻看骨件" title="向下翻看骨件"><svg aria-hidden="true"><use href="#i-down"/></svg></button></div>
+    </div>
     <div id="tray" role="group" aria-label="可选骨件"></div>
     <div class="selection-foot"><span class="selection-icon" aria-hidden="true"><svg class="ui-icon"><use href="#i-pointer"/></svg></span><div class="selection-copy"><p id="selectionName">尚未选择骨件</p><p id="selectionInfo">点选骨件可查看名称与关节信息。</p></div></div>
   </aside>
@@ -180,15 +218,16 @@ kbd{font:inherit;white-space:nowrap}
   <div class="dialog-heading"><h2 id="helpTitle">操作说明</h2><button type="button" class="tool icon-only" id="closeHelpBtn" title="关闭" aria-label="关闭操作说明"><svg aria-hidden="true"><use href="#i-x"/></svg></button></div>
   <dl class="dialog-rows">
     <div><dt>拖动拼装</dt><dd>从托盘拿起骨件，靠近相应关节。骨件会在手中转正，松手即可归位。</dd></div>
-    <div><dt>点按拼装</dt><dd>先点选托盘里的骨件，再点模型上对应的关节。</dd></div>
-    <div><dt>观察模型</dt><dd id="inspectHelp">拖动空白处旋转。滚动鼠标滚轮或双指捏合可缩放。</dd></div>
+    <div><dt>点按拼装</dt><dd>先点选托盘里的骨件，再点模型上对应的关节。正面观察时，人体的左侧在画面右边。</dd></div>
+    <div><dt>观察关节</dt><dd id="inspectHelp">选中骨件后点“查看关节”可放大相应位置。拖动空白处旋转，滚轮或双指捏合缩放。</dd></div>
+    <div><dt>切换练习</dt><dd>点击页首的拼装范围可切换练习。各练习在本页打开期间分别保留进度。</dd></div>
     <div><dt>键盘操作</dt><dd>用 <kbd>Tab</kbd> 聚焦骨件，按 <kbd>Enter</kbd> 拿起。用方向键移动，按住 <kbd>Shift</kbd> 微调。<kbd>Enter</kbd> 放置，<kbd>Esc</kbd> 放回。</dd></div>
   </dl>
   <div id="credits"></div>
 </dialog>
 <dialog id="restartDialog" aria-labelledby="restartTitle">
   <div class="dialog-heading"><h2 id="restartTitle">重新开始拼装？</h2></div>
-  <p>已归位的骨件会放回托盘。</p>
+  <p id="restartMessage">当前练习中已归位的骨件会放回托盘。</p>
   <div class="dialog-actions"><button type="button" class="tool" id="cancelRestart" autofocus>继续拼装</button><button type="button" class="tool primary" id="confirmRestart">重新开始</button></div>
 </dialog>
 <!--ENGINE-->

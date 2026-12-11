@@ -4,7 +4,8 @@
   const TAU = 2 * Math.PI;
   const makeCanvas = (w, h) => Object.assign(document.createElement('canvas'), {width:w, height:h});
   function readBuffer(encoded, Type) {
-    const bytes = Uint8Array.from(atob(encoded), ch => ch.charCodeAt(0));
+    const binary = atob(encoded), bytes = new Uint8Array(binary.length);
+    for (let i=0;i<binary.length;i++) bytes[i]=binary.charCodeAt(i);
     return new Type(bytes.buffer);
   }
 
@@ -64,188 +65,392 @@
       }
     }
     context.putImageData(pixels,0,0);
-    return {canvas,x:x0,y:y1,w:w/density,h:h/density,depth:depth/nv};
+    return {canvas,x:x0,y:y1,w:w/density,h:h/density,depth:depth/nv,zBuffer,density};
   }
 
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+  const middle = ([low, high]) => low.map((val, i) => (val + high[i]) / 2);
+
   class FlatBoneWorkbench {
-    constructor({canvas,model,onChange,onView}) {
-      this.canvas=canvas; this.context=canvas.getContext('2d'); this.model=model;
-      this.onChange=onChange || (() => {}); this.onView=onView || (()=>{});
-      this.parts=new Map(model.parts.map(p=>[p.id,decodePart(p)])); this.placed=new Set();
-      this.cache=new Map(); this.thumbs=new Map(); this.selected=null; this.lastId=null; this.phase='idle';
-      this.yaw=0; this.zoom=1; this.hints=false; this.drag=null; this.held=null; this.angle=0;
-      this.drawQueued=false; this.floor=model.bounds[0][1]; this.ceiling=model.bounds[1][1];
-      canvas.style.touchAction='none';
-      canvas.addEventListener('pointerdown',e=>this.downOnStage(e));
-      canvas.addEventListener('pointermove',e=>{
-        if(!this.drag && this.selected && e.pointerType!=='touch') this.updateHeld(e.clientX,e.clientY);
-      });
-      canvas.addEventListener('pointerleave',()=>{
-        if(!this.drag && this.selected && this.held){
-          this.held=null; this.emit('selected',this.selected); this.invalidate();
+    constructor({canvas, model, onChange, onView}) {
+      this.canvas = canvas;
+      this.context = canvas.getContext('2d');
+      this.model = model;
+      this.onChange = onChange || (() => {});
+      this.onView = onView || (() => {});
+      this.parts = new Map(model.parts.map(p => [p.id, decodePart(p)]));
+      this.total = model.parts.filter(p => !p.fixed).length;
+      this.center = middle(model.bounds);
+      this.lookAt = [...this.center];
+      this.placed = new Set();
+      this.cache = new Map();
+      this.thumbs = new Map();
+      this.selected = this.lastId = this.drag = this.held = null;
+      this.phase = 'idle';
+      this.yaw = this.angle = 0;
+      this.zoom = 1;
+      this.hints = false;
+      this.touches = new Map();
+      this.pinch = null;
+      this.frame = null;
+      this.disposed = false;
+      this.listeners = new AbortController();
+      const listen = (object, name, callback, options = {}) =>
+        object.addEventListener(name, callback, {...options, signal:this.listeners.signal});
+
+      canvas.style.touchAction = 'none';
+      listen(canvas, 'pointerdown', e => this.downOnStage(e));
+      listen(canvas, 'contextmenu', e => e.preventDefault());
+      listen(canvas, 'pointermove', e => {
+        if (!this.drag && !this.pinch && this.selected && e.pointerType === 'mouse' && !e.buttons) {
+          this.updateHeld(e.clientX, e.clientY);
         }
       });
-      window.addEventListener('pointermove',e=>this.move(e),{passive:false});
-      window.addEventListener('pointerup',e=>this.end(e));
-      window.addEventListener('pointercancel',e=>this.cancelPointer(e));
-      window.addEventListener('blur',()=>{if(this.drag)this.cancelPointer({pointerId:this.drag.pointer});});
-      canvas.addEventListener('wheel',e=>{ e.preventDefault(); this.zoomBy(e.deltaY<0?1.09:1/1.09); },{passive:false});
-      canvas.addEventListener('keydown',e=>this.key(e));
-      this.observer=new ResizeObserver(()=>this.invalidate()); this.observer.observe(canvas);
+      listen(canvas, 'pointerleave', () => {
+        if (!this.drag && this.selected && this.held) this.clearHeld();
+      });
+      listen(window, 'pointermove', e => this.move(e), {passive:false});
+      listen(window, 'pointerup', e => this.end(e));
+      listen(window, 'pointercancel', e => this.cancelPointer(e));
+      listen(window, 'blur', () => this.cancelGesture());
+      listen(canvas, 'wheel', e => {
+        e.preventDefault();
+        this.zoomBy(Math.exp(-clamp(e.deltaY, -160, 160) * .0015), e.clientX, e.clientY);
+      }, {passive:false});
+      listen(canvas, 'keydown', e => this.key(e));
+      this.observer = new ResizeObserver(() => this.invalidate());
+      this.observer.observe(canvas);
       this.invalidate();
     }
-    get state(){return {selected:this.selected, placed:Array.from(this.placed),phase:this.phase,lastId:this.lastId};}
-    emit(phase,id=this.lastId){
-      if (this.phase===phase && this.lastId===id)return;
-      this.phase=phase; this.lastId=id; this.onChange(this.state);
+
+    get state() {
+      return {selected:this.selected, placed:[...this.placed], phase:this.phase, lastId:this.lastId};
     }
-    descriptor(){
-      const box=this.canvas.getBoundingClientRect(), height=this.ceiling-this.floor;
-      const scale=Math.min(box.height*.81/height,box.width/(height*.64))*this.zoom;
-      return {box,scale,x:box.width/2,y:box.height*.5+(this.ceiling+this.floor)*scale*.5};
+    emit(phase, id = this.lastId) {
+      if (this.phase === phase && this.lastId === id) return;
+      this.phase = phase;
+      this.lastId = id;
+      this.onChange(this.state);
     }
-    projection(p,layout){
-      return {x:layout.x+(Math.cos(this.yaw)*p[0]-Math.sin(this.yaw)*p[2])*layout.scale,y:layout.y-p[1]*layout.scale};
+    descriptor() {
+      const box = this.canvas.getBoundingClientRect();
+      const [low, high] = this.model.bounds;
+      const width = Math.hypot(high[0]-low[0], high[2]-low[2]);
+      const baseScale = Math.min(box.height*.85/(high[1]-low[1]), box.width*.85/width);
+      const scale = baseScale * this.zoom;
+      const cosine = Math.cos(this.yaw), sine = Math.sin(this.yaw);
+      const viewX = cosine*this.lookAt[0] - sine*this.lookAt[2];
+      return {box, scale, baseScale, cosine, sine, x:box.width*.5-viewX*scale, y:box.height*.5+this.lookAt[1]*scale};
     }
-    targetScreen(id){
-      const g=this.descriptor(),p=this.projection(this.parts.get(id).anchor,g);
-      return {x:p.x+g.box.left,y:p.y+g.box.top};
+    targetScreen(id) {
+      const part = this.parts.get(id);
+      if (!part) return null;
+      const g = this.descriptor(), p = part.anchor;
+      return {x:g.box.left+g.x+(g.cosine*p[0]-g.sine*p[2])*g.scale,
+              y:g.box.top+g.y-p[1]*g.scale};
     }
-    sheet(yaw=this.yaw){
-      const key=Math.round(yaw*180/Math.PI);
-      if(!this.cache.has(key)){
-        if(this.cache.size>=5)this.cache.delete(this.cache.keys().next().value);
-        const list=new Map(),c=Math.cos(yaw),s=Math.sin(yaw);
-        this.parts.forEach((part,id)=>list.set(id,shadeBone(part,c,s)));
+    getTargetScreen(id) { return this.targetScreen(id); }
+
+    // All parts for a particular yaw share one cached view. The original triangles
+    // supply both shaded pixels and per-pixel depth for picking overlapping bones.
+    sheet(yaw = this.yaw) {
+      const key = ((Math.round(yaw*180/Math.PI)%360)+360)%360;
+      if (!this.cache.has(key)) {
+        if (this.cache.size >= 3) this.cache.delete(this.cache.keys().next().value);
+        const list = new Map(), c = Math.cos(yaw), s = Math.sin(yaw);
+        this.parts.forEach((p, id) => list.set(id, shadeBone(p,c,s)));
         this.cache.set(key,list);
       }
       return this.cache.get(key);
     }
-    thumbnail(id){
-      if(this.thumbs.has(id))return this.thumbs.get(id);
-      const sprite=this.sheet(0).get(id).canvas, can=makeCanvas(240,132), c=can.getContext('2d');
-      const angle=id.startsWith('patella')?0.1:0.96;
-      const cs=Math.abs(Math.cos(angle)),sn=Math.abs(Math.sin(angle));
-      const s=Math.min(200/(sprite.width*cs+sprite.height*sn),112/(sprite.height*cs+sprite.width*sn));
-      c.translate(120,66);c.rotate(angle);c.scale(s,s);c.drawImage(sprite,-sprite.width/2,-sprite.height/2);
-      const data=can.toDataURL('image/png'); this.thumbs.set(id,data);return data;
+    thumbnail(id) {
+      if (this.thumbs.has(id)) return this.thumbs.get(id);
+      if (!this.parts.has(id)) return '';
+      const sprite = this.sheet(0).get(id).canvas, can = makeCanvas(240,132), ctx = can.getContext('2d');
+      const longBone = /^(femur|tibia|fibula|humerus|radius|ulna)/i.test(id);
+      const angle = longBone ? (id.endsWith('L') ? -.91 : .91) : 0;
+      const cs = Math.abs(Math.cos(angle)), sn = Math.abs(Math.sin(angle));
+      const scale = Math.min(202/(sprite.width*cs+sprite.height*sn),114/(sprite.height*cs+sprite.width*sn));
+      ctx.translate(120,66);
+      ctx.rotate(angle);
+      ctx.scale(scale,scale);
+      ctx.drawImage(sprite,-sprite.width/2,-sprite.height/2);
+      const data = can.toDataURL('image/png');
+      this.thumbs.set(id,data);
+      return data;
     }
-    select(id){
-      if(!this.parts.has(id)||this.parts.get(id).fixed||this.placed.has(id))return;
-      this.held=null; this.drag=null; this.selected=id; this.emit('selected',id); this.invalidate();
-    }
-    beginDrag(id,e){
-      if(e.button!==0||this.drag||!this.parts.has(id)||this.placed.has(id))return;
-      this.select(id);this.capture(e,'tray');
-    }
-    capture(e,source){
-      this.drag={source,pointer:e.pointerId,x:e.clientX,y:e.clientY,angle:this.yaw,moved:false};
-      try{e.currentTarget.setPointerCapture(e.pointerId);}catch{}
-      e.preventDefault();
-    }
-    downOnStage(e){
-      if(e.button!==0||this.drag)return;
-      this.canvas.focus({preventScroll:true});
-      this.capture(e,this.selected?'stage':'orbit');
-      if(this.selected)this.updateHeld(e.clientX,e.clientY);
-    }
-    move(e){
-      const d=this.drag;
-      if(!d||d.pointer!==e.pointerId)return;
-      if(Math.hypot(e.clientX-d.x,e.clientY-d.y)>5)d.moved=true;
-      if(d.source==='orbit'){
-        if(d.moved){
-          const offset=Math.round((e.clientX-d.x)/17)*Math.PI/12;
-          if(d.angle+offset!==this.yaw){this.yaw=d.angle+offset;this.onView('自由视角');this.invalidate();}
-        }
-      }else if(d.moved || d.source==='stage')this.updateHeld(e.clientX,e.clientY);
-      if(e.cancelable)e.preventDefault();
-    }
-    within(id,x,y){
-      const target=this.targetScreen(id),distance=Math.hypot(x-target.x,y-target.y);
-      const g=this.descriptor(), tolerance=Math.max(13,Math.min(33,0.048*g.scale));
-      if(distance>tolerance)return false;
-      for(const part of this.parts.values()){
-        if(part.fixed||part.id===id)continue;
-        const other=this.targetScreen(part.id);
-        if(Math.hypot(other.x-x,other.y-y)+1.5<distance)return false;
-      }
+
+    select(id) {
+      const part = this.parts.get(id);
+      if (!part || part.fixed || this.placed.has(id)) return false;
+      this.held = this.drag = null;
+      this.selected = id;
+      this.emit('selected',id);
+      this.invalidate();
       return true;
     }
-    updateHeld(x,y){
-      const near=this.within(this.selected,x,y);
-      if(!this.held)this.angle=-0.65;
-      this.held={x,y,near};
-      this.emit(near?'aligned':'dragging',this.selected);this.invalidate();
+    beginDrag(id,e) {
+      if (e.button !== 0 || this.drag || this.pinch || !this.select(id)) return;
+      this.capture(e,'tray');
     }
-    end(e){
-      const d=this.drag;if(!d||d.pointer!==e.pointerId)return;
-      if(d.source==='orbit'){this.drag=null;return;}
-      if(d.source==='tray'&&!d.moved && !this.held){this.drag=null;return;}
-      const id=this.selected;
+    capture(e,source) {
+      this.drag = {source, pointer:e.pointerId, x:e.clientX, y:e.clientY,
+        lastX:e.clientX, lastY:e.clientY, angle:this.yaw, moved:false};
+      try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
+      e.preventDefault();
+    }
+    downOnStage(e) {
+      if (e.pointerType === 'touch') {
+        this.touches.set(e.pointerId, {x:e.clientX,y:e.clientY});
+        if (this.touches.size === 2) {
+          this.drag = null;
+          this.clearHeld();
+          this.pinch = this.pinchGeometry();
+          this.canvas.setPointerCapture(e.pointerId);
+          e.preventDefault();
+          return;
+        }
+      }
+      if (this.drag || this.pinch || ![0,1,2].includes(e.button)) return;
+      this.canvas.focus({preventScroll:true});
+      const pan = e.button === 1 || (e.button === 0 && e.shiftKey);
+      const source = pan ? 'pan' : (this.selected && e.button === 0 ? 'stage' : 'orbit');
+      this.capture(e,source);
+      if (source === 'stage') {
+        this.updateHeld(e.clientX,e.clientY);
+        if (!this.held.near && !this.frontPart(e.clientX,e.clientY)) this.drag.source = 'maybeOrbit';
+      }
+    }
+    pinchGeometry() {
+      const [a,b] = this.touches.values();
+      return {x:(a.x+b.x)/2, y:(a.y+b.y)/2, distance:Math.max(1,Math.hypot(a.x-b.x, a.y-b.y))};
+    }
+    move(e) {
+      if (this.touches.has(e.pointerId)) this.touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
+      if (this.pinch && this.touches.size >= 2) {
+        const prev = this.pinch, next = this.pinchGeometry();
+        this.zoomBy(next.distance/prev.distance, prev.x, prev.y);
+        this.panBy(next.x-prev.x, next.y-prev.y);
+        this.pinch = next;
+        e.preventDefault();
+        return;
+      }
+      const d = this.drag;
+      if (!d || d.pointer !== e.pointerId) return;
+      if (Math.hypot(e.clientX-d.x,e.clientY-d.y) > 5) d.moved = true;
+      if (d.moved && d.source === 'maybeOrbit') {
+        d.source = 'orbit';
+        this.clearHeld();
+      }
+      if (d.source === 'pan') {
+        this.panBy(e.clientX-d.lastX,e.clientY-d.lastY);
+      } else if (d.source === 'orbit') {
+        const yaw = d.angle - Math.round((e.clientX-d.x)/17)*Math.PI/12;
+        if (d.moved && yaw !== this.yaw) {
+          this.yaw = yaw;
+          this.onView('自由视角');
+          this.invalidate();
+        }
+      } else if (d.moved || d.source === 'stage') {
+        this.updateHeld(e.clientX,e.clientY);
+      }
+      d.lastX = e.clientX;
+      d.lastY = e.clientY;
+      if (e.cancelable) e.preventDefault();
+    }
+
+    frontPart(x,y, g = this.descriptor()) {
+      const u = (x-g.box.left-g.x)/g.scale, v = (g.y-y+g.box.top)/g.scale;
+      let nearest = -Infinity, id = null;
+      for (const [candidate, s] of this.sheet()) {
+        const px = Math.floor((u-s.x)*s.density);
+        const py = Math.floor((s.y-v)*s.density);
+        if (px<0 || py<0 || px>=s.canvas.width || py>=s.canvas.height) continue;
+        const depth = s.zBuffer[py*s.canvas.width+px];
+        if (depth>nearest) { nearest = depth; id = candidate; }
+      }
+      return id;
+    }
+    within(id,x,y) {
+      const g = this.descriptor(), box = g.box;
+      if (x<box.left || x>box.right || y<box.top || y>box.bottom) return false;
+      const target = this.targetScreen(id), distance = Math.hypot(x-target.x,y-target.y);
+      if (distance < 1.5) return true;
+      const tolerance = clamp(box.height*.039, 14,31);
+      // Reject a clearly nearer neighbouring joint before considering the mesh.
+      // Long bones can span their neighbour's socket in the current projection.
+      for (const p of this.parts.values()) {
+        if (p.fixed || p.id===id) continue;
+        const other = this.targetScreen(p.id);
+        const gap = Math.hypot(target.x-other.x,target.y-other.y);
+        if (gap<2.5) continue;
+        const d = Math.hypot(other.x-x,other.y-y);
+        if (d<Math.min(11,gap*.46) && d+1.4<distance) return false;
+      }
+      if (distance <= tolerance) return true;
+      return this.frontPart(x,y,g) === id;
+    }
+    updateHeld(x,y) {
+      if (!this.selected) return;
+      const near = this.within(this.selected,x,y);
+      if (!this.held) this.angle = -.65;
+      this.held = {x,y,near};
+      this.emit(near ? 'aligned' : 'dragging', this.selected);
+      this.invalidate();
+    }
+    clearHeld() {
+      this.held = null;
+      if (this.selected) this.emit('selected',this.selected);
+      this.invalidate();
+    }
+    end(e) {
+      this.touches.delete(e.pointerId);
+      if (this.pinch) { if(this.touches.size<2) this.pinch=null; return; }
+      const d = this.drag;
+      if (!d || d.pointer !== e.pointerId) return;
+      this.drag = null;
+      if (d.source === 'orbit' || d.source === 'pan' || (d.source==='tray' && !d.moved)) return;
+      const id = this.selected;
+      if (!id) return;
       this.updateHeld(e.clientX,e.clientY);
-      this.drag=null;
-      if(this.held.near)this.place(id);
-      else {this.held=null;this.emit('wrong',id);this.invalidate();}
+      if (this.held.near) this.place(id);
+      else { this.held=null; this.emit('wrong',id); this.invalidate(); }
     }
-    place(id){
-      this.placed.add(id);this.selected=null;this.held=null;this.drag=null;
-      const remaining=Array.from(this.parts.values()).some(p=>!p.fixed&&!this.placed.has(p.id));
-      this.emit(remaining?'placed':'complete',id);this.invalidate();
+    place(id) {
+      if (!this.parts.has(id) || this.parts.get(id).fixed || this.placed.has(id)) return;
+      this.placed.add(id);
+      this.selected = this.held = this.drag = null;
+      this.emit(this.placed.size === this.total ? 'complete':'placed',id);
+      this.invalidate();
     }
-    cancelPointer(e){
-      if(!this.drag || this.drag.pointer!==e.pointerId)return;
-      this.held=null;this.drag=null;this.emit(this.selected?'selected':'idle',this.selected);this.invalidate();
+    cancelPointer(e) {
+      this.touches.delete(e.pointerId);
+      if (this.pinch || this.drag?.pointer===e.pointerId) this.cancelGesture();
     }
-    key(e){
-      if(e.key==='Escape'){this.selected=null;this.drag=null;this.held=null;this.emit('idle',null);this.invalidate();return;}
-      if(!this.selected)return;
-      const step=e.shiftKey?2:11, differences={ArrowLeft:[-step,0],ArrowRight:[step,0],ArrowUp:[0,-step],ArrowDown:[0,step]};
-      if(differences[e.key]){
-        const box=this.canvas.getBoundingClientRect(), prev=this.held || {x:box.left+box.width*.5,y:box.top+box.height*.5};
-        const [dx,dy]=differences[e.key];this.updateHeld(prev.x+dx,prev.y+dy);e.preventDefault();
-      }else if(e.key==='Enter'||e.key===' '){
-        if(this.held?.near)this.place(this.selected);
+    cancelGesture() {
+      this.touches.clear();
+      this.drag = this.pinch = null;
+      this.clearHeld();
+    }
+    key(e) {
+      if (e.key === 'Escape') {
+        this.selected = this.held = this.drag = null;
+        this.emit(this.placed.size===this.total ? 'complete':'idle',null);
+        this.invalidate();
+        return;
+      }
+      if (!this.selected) return;
+      const step = e.shiftKey ? 2 : 11;
+      const differences = {ArrowLeft:[-step,0],ArrowRight:[step,0],ArrowUp:[0,-step],ArrowDown:[0,step]};
+      if (differences[e.key]) {
+        const box = this.canvas.getBoundingClientRect();
+        const target = this.targetScreen(this.selected);
+        const prev = this.held || {x:clamp(target.x+50,box.left+3,box.right-3),y:clamp(target.y+25,box.top+3,box.bottom-3)};
+        const [dx,dy] = differences[e.key];
+        this.updateHeld(prev.x+dx,prev.y+dy);
+        e.preventDefault();
+      } else if (e.key==='Enter' || e.key===' ') {
+        if (this.held?.near) this.place(this.selected);
         else this.emit('wrong',this.selected);
         e.preventDefault();
       }
     }
-    reset(){this.placed.clear();this.selected=null;this.held=null;this.drag=null;this.emit('idle',null);this.invalidate();}
-    setHints(enabled){this.hints=!!enabled;this.invalidate();}
-    resetView(){this.yaw=0;this.zoom=1;this.onView('正面');this.invalidate();}
-    setView(name){
-      this.yaw=name==='back'?Math.PI:name==='side'?Math.PI/2:0;
-      this.onView(name==='back'?'背面':name==='side'?'侧面':'正面');this.invalidate();
+
+    restorePlaced(ids) {
+      this.placed = new Set([...ids].filter(id=>this.parts.has(id) && !this.parts.get(id).fixed));
+      this.selected = this.lastId = this.held = this.drag = this.pinch = null;
+      this.touches.clear();
+      this.phase = this.total && this.placed.size===this.total ? 'complete':'idle';
+      this.onChange(this.state);
+      this.invalidate();
     }
-    zoomBy(factor){this.zoom=Math.max(.65,Math.min(2.25,this.zoom*factor));this.invalidate();}
-    invalidate(){if(!this.drawQueued){this.drawQueued=true;requestAnimationFrame(()=>{this.drawQueued=false;this.draw();});}}
-    draw(){
-      const g=this.descriptor(),{box,scale}=g, c=this.context, dpr=Math.min(2,devicePixelRatio||1);
-      if(!box.width||!box.height)return;
-      const w=Math.round(box.width*dpr),h=Math.round(box.height*dpr);
-      if(this.canvas.width!==w||this.canvas.height!==h){this.canvas.width=w;this.canvas.height=h;}
-      c.setTransform(dpr,0,0,dpr,0,0);c.clearRect(0,0,box.width,box.height);
-      const sprites=this.sheet(), positions=Array.from(sprites).sort((a,b)=>a[1].depth-b[1].depth);
-      for(const [id,s] of positions){
-        const part=this.parts.get(id);
-        c.globalAlpha=part.fixed||this.placed.has(id)?1:.38;
+    reset() { this.restorePlaced([]); }
+    setHints(enabled) { this.hints=!!enabled; this.invalidate(); }
+    resetView() {
+      this.yaw = 0; this.zoom = 1; this.lookAt = [...this.center];
+      this.clearHeld(); this.onView('正面');
+    }
+    setView(name) {
+      this.yaw = name==='back' ? Math.PI : name==='side' || name==='left' ? Math.PI/2 : name==='right' ? -Math.PI/2 : 0;
+      this.clearHeld();
+      this.onView(name==='back' ? '背面' : this.yaw===0 ? '正面' : '侧面');
+    }
+    panBy(dx,dy) {
+      const g = this.descriptor();
+      if (!g.scale) return;
+      this.lookAt[0] -= dx*g.cosine/g.scale;
+      this.lookAt[1] += dy/g.scale;
+      this.lookAt[2] += dx*g.sine/g.scale;
+      this.invalidate();
+    }
+    zoomBy(factor, x, y) {
+      const before = this.descriptor(), old = this.zoom;
+      this.zoom = clamp(old*factor,.7,7);
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        const ratio = this.zoom/old;
+        this.panBy((1-ratio)*(x-before.box.left-before.box.width/2),
+                   (1-ratio)*(y-before.box.top-before.box.height/2));
+      }
+      this.invalidate();
+    }
+    focusPart(id) {
+      const part = this.parts.get(id);
+      if (!part) return false;
+      const g = this.descriptor(), [low,high] = part.bounds;
+      if (!g.baseScale) return false;
+      const width = Math.abs(g.cosine)*(high[0]-low[0])+Math.abs(g.sine)*(high[2]-low[2]);
+      const h = Math.max(high[1]-low[1],.04);
+      this.zoom = clamp(Math.min(g.box.width*.58/Math.max(width,.04),g.box.height*.57/h)/g.baseScale,1,7);
+      const center = middle(part.bounds);
+      this.lookAt = center.map((v,i)=>v*.65+part.anchor[i]*.35);
+      this.clearHeld();
+      return true;
+    }
+    invalidate() {
+      if (this.disposed || this.frame !== null) return;
+      this.frame = requestAnimationFrame(()=>{
+        this.frame = null;
+        if (!this.disposed) this.draw();
+      });
+    }
+    dispose() {
+      if (this.disposed) return;
+      this.disposed = true;
+      this.listeners.abort();
+      this.observer.disconnect();
+      if (this.frame !== null) cancelAnimationFrame(this.frame);
+      this.frame = this.drag = this.pinch = this.held = null;
+      this.touches.clear(); this.cache.clear(); this.thumbs.clear(); this.parts.clear();
+    }
+    draw() {
+      const g = this.descriptor(), {box,scale} = g, c = this.context, dpr = Math.min(2,devicePixelRatio||1);
+      if (!box.width || !box.height) return;
+      const w = Math.round(box.width*dpr), h = Math.round(box.height*dpr);
+      if (this.canvas.width!==w || this.canvas.height!==h) { this.canvas.width=w; this.canvas.height=h; }
+      c.setTransform(dpr,0,0,dpr,0,0);
+      c.clearRect(0,0,box.width,box.height);
+      const sprites = this.sheet(), sorted = [...sprites].sort((a,b)=>a[1].depth-b[1].depth);
+      for (const [id,s] of sorted) {
+        const part = this.parts.get(id);
+        c.globalAlpha = part.fixed || this.placed.has(id) ? 1 : .38;
         c.drawImage(s.canvas,g.x+s.x*scale,g.y-s.y*scale,s.w*scale,s.h*scale);
       }
-      c.globalAlpha=1;
-      if(!this.selected)return;
-      const t=this.targetScreen(this.selected), u=t.x-box.left,v=t.y-box.top;
-      if(this.hints || this.held?.near){
-        c.save();c.strokeStyle='#47806e';c.lineWidth=1.5;c.setLineDash(this.held?.near?[]:[3,4]);
-        c.beginPath();c.arc(u,v,this.held?.near?13:18,0,TAU);c.stroke();c.restore();
+      c.globalAlpha = 1;
+      if (!this.selected) return;
+      const t = this.targetScreen(this.selected), u=t.x-box.left, v=t.y-box.top;
+      if (this.hints || this.held?.near) {
+        c.save(); c.strokeStyle='#47806e'; c.lineWidth=1.5; c.setLineDash(this.held?.near?[]:[3,4]);
+        c.beginPath(); c.arc(u,v,this.held?.near?13:18,0,TAU); c.stroke(); c.restore();
       }
-      if(!this.held)return;
-      const s=sprites.get(this.selected), tx=this.held.near?u:this.held.x-box.left,ty=this.held.near?v:this.held.y-box.top;
-      const targetAngle=this.held.near?0:-.65;
-      this.angle+=(targetAngle-this.angle)*.23;
-      c.save();c.translate(tx,ty);c.rotate(this.angle);c.shadowColor='rgba(43,57,46,.24)';c.shadowBlur=5;c.shadowOffsetY=3;
-      c.drawImage(s.canvas,g.x+s.x*scale-u,g.y-s.y*scale-v,s.w*scale,s.h*scale);c.restore();
-      if(Math.abs(targetAngle-this.angle)>.003)this.invalidate();
+      if (!this.held) return;
+      const s = sprites.get(this.selected), tx=this.held.near?u:this.held.x-box.left, ty=this.held.near?v:this.held.y-box.top;
+      const targetAngle = this.held.near ? 0 : -.65;
+      this.angle += (targetAngle-this.angle)*.23;
+      c.save(); c.translate(tx,ty); c.rotate(this.angle); c.shadowColor='rgba(43,57,46,.24)'; c.shadowBlur=5; c.shadowOffsetY=3;
+      c.drawImage(s.canvas,g.x+s.x*scale-u,g.y-s.y*scale-v,s.w*scale,s.h*scale);
+      c.restore();
+      if (Math.abs(targetAngle-this.angle)>.003) this.invalidate();
     }
   }
-  window.FlatBoneWorkbench=FlatBoneWorkbench;
+  window.FlatBoneWorkbench = FlatBoneWorkbench;
 })();

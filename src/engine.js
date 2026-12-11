@@ -53,7 +53,18 @@
   }
 
   class BoneWorkbench {
-    constructor({ canvas, model, onChange = () => {}, onView = () => {} }) {
+    constructor(options) {
+      this.events = new AbortController();
+      this.stopped = false;
+      try {
+        this.initialize(options);
+      } catch (error) {
+        this.dispose();
+        throw error;
+      }
+    }
+
+    initialize({ canvas, model, onChange = () => {}, onView = () => {} }) {
       this.canvas = canvas;
       this.onChange = onChange;
       this.onView = onView;
@@ -67,7 +78,7 @@
       this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       this.renderer.outputColorSpace = T.SRGBColorSpace;
       lights(this.scene);
-      this.ghostMat = new T.MeshStandardMaterial({color: 0x728178, roughness: 0.95, transparent: true, opacity: 0.29, depthWrite: false, side: T.FrontSide, vertexColors:true});
+      this.ghostMat = new T.MeshStandardMaterial({color: 0x728178, roughness: 0.95, transparent: true, opacity: 0.34, depthWrite: false, side: T.FrontSide, vertexColors:true});
       this.boneMat = new T.MeshStandardMaterial({color: 0xd8c9ad, roughness: 0.78, metalness: 0, vertexColors: true});
       this.previewMat = this.boneMat.clone();
       this.previewMat.color.setHex(0xd5cbb0);
@@ -77,6 +88,9 @@
       for (const part of model.parts) this.addPart(part);
       this.sceneBounds.getSize(this.size = V());
       this.sceneBounds.getCenter(this.center = V());
+      this.pivot = this.center.clone();
+      this.panBounds = this.sceneBounds.clone().expandByScalar(this.size.y * .09);
+      this.scene.updateMatrixWorld(true);
       this.sceneHeight = this.size.y;
       this.camera.far = this.sceneHeight * 15;
       this.camera.near = this.sceneHeight * 0.005;
@@ -84,7 +98,7 @@
       this.pointer = new T.Vector2();
       this.plane = new T.Plane();
       this.normal = V();
-      this.workVector = V();
+      this.panVector = V();
       this.aimPosition = V();
       this.aimRotation = new T.Quaternion();
       this.looseRotation = new T.Quaternion();
@@ -97,6 +111,7 @@
       this.touches = new Map();
       this.keyboardPoint = null;
       this.photoCache = new Map();
+      this.eventCapture = new Map();
       this.yaw = 0; this.pitch = 0.015; this.zoom = 1;
       this.dirty = true; this.stopped = false; this.rect = null;
       this.lastTick = performance.now();
@@ -161,13 +176,17 @@
       if (rect.width<1 || rect.height<1) return;
       this.rect=rect;this.renderer.setSize(Math.round(rect.width),Math.round(rect.height),false);this.updateCamera();
     }
+    baseHeight() {
+      const aspect = this.rect.width / this.rect.height;
+      return Math.max(this.size.y * 1.14, Math.hypot(this.size.x, this.size.z) * 1.14 / aspect);
+    }
     updateCamera() {
       if (!this.rect) return;
       const aspect=this.rect.width/this.rect.height;
-      const h=Math.max(this.size.y*1.14,Math.max(this.size.x,this.size.z)*1.65/aspect)/this.zoom;
+      const h=this.baseHeight()/this.zoom;
       this.camera.left=-h*aspect/2;this.camera.right=h*aspect/2;this.camera.top=h/2;this.camera.bottom=-h/2;
       const d=this.sceneHeight*3;
-      const target=this.workVector.copy(this.center);
+      const target=this.pivot;
       this.camera.position.copy(target).add(V(Math.sin(this.yaw)*Math.cos(this.pitch)*d,Math.sin(this.pitch)*d,Math.cos(this.yaw)*Math.cos(this.pitch)*d));
       this.camera.up.copy(UP);this.camera.lookAt(target);this.camera.updateProjectionMatrix();this.camera.updateMatrixWorld(true);
       this.contactShadow.quaternion.copy(this.camera.quaternion);
@@ -175,7 +194,10 @@
       this.dirty=true;
       this.updateSocket();
     }
-    resetView() {this.yaw=0;this.pitch=.015;this.zoom=1;this.updateCamera();this.onView('正面');}
+    resetView() {
+      this.yaw=0;this.pitch=.015;this.zoom=1;this.pivot.copy(this.center);
+      this.updateCamera();this.onView('正面');
+    }
     setView(which) {
       if (which==='front') this.yaw=0;
       else if (which==='back') this.yaw=Math.PI;
@@ -184,7 +206,44 @@
       else return;
       this.pitch=.015;this.updateCamera();this.onView(which==='front'?'正面':which==='back'?'背面':'侧面');
     }
-    zoomBy(factor) {this.zoom=clamp(this.zoom*factor, .70,2.25);this.updateCamera();}
+    focusPart(id = this.state.selected) {
+      const part = this.pieces.get(id);
+      if (!part || !this.rect) return false;
+      const bounds = part.geometry.boundingBox;
+      // Keep the insertion joint and the rest of the piece in view when zoomed.
+      const center = bounds.getCenter(V()).add(part.anchor);
+      this.pivot.copy(part.anchor).lerp(center, .65);
+      const right = V(1,0,0).applyQuaternion(this.camera.quaternion);
+      const up = V(0,1,0).applyQuaternion(this.camera.quaternion);
+      const aspect = this.rect.width / this.rect.height;
+      let height = this.baseHeight() / 7;
+      for (const x of [bounds.min.x, bounds.max.x]) {
+        for (const y of [bounds.min.y, bounds.max.y]) {
+          for (const z of [bounds.min.z, bounds.max.z]) {
+            const delta = V(x,y,z).add(part.anchor).sub(this.pivot);
+            height = Math.max(height, Math.abs(delta.dot(right)) * 2.55 / aspect,
+              Math.abs(delta.dot(up)) * 2.55);
+          }
+        }
+      }
+      this.zoom = clamp(this.baseHeight() / height, .70, 7);
+      this.keyboardPoint = null;
+      this.hideHeld();
+      if (this.state.selected) this.setState('selected');
+      this.updateCamera();
+      return true;
+    }
+    zoomBy(factor) {
+      if (!Number.isFinite(factor) || factor <= 0) return;
+      this.zoom=clamp(this.zoom*factor,.70,7);this.updateCamera();
+    }
+    panBy(dx,dy) {
+      if (!this.rect || (!dx && !dy)) return;
+      const unit = (this.camera.top - this.camera.bottom) / this.rect.height;
+      this.panVector.set(-dx * unit, dy * unit, 0).applyQuaternion(this.camera.quaternion);
+      this.pivot.add(this.panVector).clamp(this.panBounds.min, this.panBounds.max);
+      this.updateCamera();
+    }
     setHints(on) {this.hint=!!on;this.updateSocket();}
     setHint(on) {this.setHints(on);}
     setState(phase, id=this.state.selected, lastId=this.state.lastId) {
@@ -192,9 +251,9 @@
       this.state={phase,selected:id,placed:[...this.placed],lastId};
       this.updateSocket();this.onChange({...this.state,placed:[...this.placed]});this.dirty=true;
     }
-    targetScreen(id) {
+    targetScreen(id, b=this.canvas.getBoundingClientRect()) {
       const part=this.pieces.get(id); if (!part) return null;
-      const p=part.anchor.clone().project(this.camera), b=this.canvas.getBoundingClientRect();
+      const p=part.anchor.clone().project(this.camera);
       return {x:b.left+(p.x+1)*b.width/2,y:b.top+(1-p.y)*b.height/2};
     }
     getTargetScreen(id) {return this.targetScreen(id);}
@@ -207,7 +266,7 @@
       this.sockets.visible=!!(part && (this.hint||aligned||flash));
       if (this.sockets.visible) {
         this.sockets.position.copy(part.anchor);this.sockets.quaternion.copy(this.camera.quaternion);
-        this.sockets.scale.setScalar(this.sceneHeight*(aligned?.018:.014));
+        this.sockets.scale.setScalar((this.camera.top-this.camera.bottom)*(aligned?.016:.013));
         this.ringDot.visible=!aligned&&!flash;
       }
       this.dirty=true;
@@ -225,14 +284,26 @@
     cancel() {
       this.gesture=null;this.keyboardPoint=null;this.hideHeld();this.setState(this.placed.size===this.ghosts.length?'complete':'idle',null,null);
     }
-    reset() {
-      this.gesture=null;this.keyboardPoint=null;this.flashEnd=0;this.isFloating=false;this.partsInMotion.clear();this.placed.clear();
-      for(const p of this.pieces.values()){
-        p.mesh.position.copy(p.anchor);p.mesh.quaternion.identity();p.mesh.visible=p.fixed;p.mesh.material=this.boneMat;
-        if(p.ghost) p.ghost.visible=true;
+    restorePlaced(ids = []) {
+      this.gesture=null;this.touches.clear();this.keyboardPoint=null;this.flashEnd=0;
+      this.isFloating=false;this.partsInMotion.clear();this.placed.clear();
+      for (const id of ids) {
+        const piece=this.pieces.get(id);
+        if (piece && !piece.fixed) this.placed.add(id);
       }
-      this.setState('idle',null,null);this.dirty=true;
+      for (const piece of this.pieces.values()) {
+        const installed=this.placed.has(piece.id);
+        piece.mesh.position.copy(piece.anchor);
+        piece.mesh.quaternion.identity();
+        piece.mesh.visible=piece.fixed || installed;
+        piece.mesh.material=this.boneMat;
+        if (piece.ghost) piece.ghost.visible=!installed;
+      }
+      this.state={phase:this.placed.size===this.ghosts.length?'complete':'idle',
+        selected:null, placed:[...this.placed], lastId:null};
+      this.updateSocket();this.onChange(this.state);this.dirty=true;
     }
+    reset() {this.restorePlaced([]);}
     restart() {this.reset();}
 
     nearStage(x,y) {const b=this.canvas.getBoundingClientRect();return x>=b.left&&x<=b.right&&y>=b.top&&y<=b.bottom;}
@@ -256,22 +327,26 @@
       const part=this.pieces.get(this.state.selected);if(!part) return;
       const inside=this.nearStage(x,y);
       if(!inside){part.mesh.visible=false;this.isFloating=false;this.setState('dragging');return;}
-      const screen=this.targetScreen(part.id), stage=this.canvas.getBoundingClientRect();
+      const stage=this.canvas.getBoundingClientRect(), screen=this.targetScreen(part.id,stage);
       const screenDist=Math.hypot(x-screen.x,y-screen.y);
       const radius=clamp(stage.height*.039,14,31)*(part.id.startsWith('patella')?.78:1);
       // Two knee landmarks can be only a few pixels apart. Reject the core of a
       // distinguishable neighboring socket before applying the wider ease-in radius.
       let anotherSocket=false;
-      if(screenDist>1.3 && screenDist<radius*1.25){
+      if(screenDist>1.3){
         for(const other of this.pieces.values()){
           if(other.fixed||other===part)continue;
-          const q=this.targetScreen(other.id), gap=Math.hypot(q.x-screen.x,q.y-screen.y);
-          if(gap<2.5||gap>radius*2.5)continue;
+          const q=this.targetScreen(other.id,stage), gap=Math.hypot(q.x-screen.x,q.y-screen.y);
+          if(gap<2.5)continue;
           const d=Math.hypot(x-q.x,y-q.y);
           if(d<Math.min(10,gap*.41) && d+1.2<screenDist){anotherSocket=true;break;}
         }
       }
-      const near=!anotherSocket && (screenDist<radius*(this.state.phase==='aligned'?1.25:1) || (allowTapHit&&this.hitGhost(x,y)===part.id));
+      // Taps identify the rendered outline. While carrying a piece, its joint
+      // remains under the pointer, so contour assistance stays near that joint.
+      const contourEligible = allowTapHit || screenDist < radius * 2;
+      const near=!anotherSocket && (screenDist<radius*(this.state.phase==='aligned'?1.18:1)
+        || (contourEligible && this.hitGhost(x,y)===part.id));
       this.makeRay(x,y);this.camera.getWorldDirection(this.normal);
       this.plane.setFromNormalAndCoplanarPoint(this.normal,part.anchor);
       this.ray.ray.intersectPlane(this.plane,this.aimPosition);
@@ -279,10 +354,10 @@
       if(!this.isFloating){part.mesh.position.copy(this.aimPosition);part.mesh.quaternion.copy(this.looseRotation);}
       this.isFloating=true;part.mesh.visible=true;
       if(near){
-        this.aimPosition.copy(part.anchor).addScaledVector(this.normal,-this.sceneHeight*.009);
+        this.aimPosition.copy(part.anchor).addScaledVector(this.normal,-(this.camera.top-this.camera.bottom)*.009);
         this.aimRotation.identity();part.mesh.material=this.previewMat;
       }else{
-        this.aimPosition.addScaledVector(this.normal,-this.sceneHeight*.025);
+        this.aimPosition.addScaledVector(this.normal,-(this.camera.top-this.camera.bottom)*.025);
         this.aimRotation.copy(this.looseRotation);part.mesh.material=this.boneMat;
       }
       this.setState(near?'aligned':'dragging');this.dirty=true;
@@ -297,7 +372,9 @@
       this.partsInMotion.add(p);this.flashEnd=performance.now()+440;
       this.setState(this.placed.size===this.ghosts.length?'complete':'placed',null,id);
     }
-    capture(element,id) {try{element.setPointerCapture(id);}catch(_){/* Document listeners still receive ordinary mouse events. */}}
+    capture(element,id) {
+      try {element.setPointerCapture(id);this.eventCapture.set(id,element);} catch { /* window input remains available */ }
+    }
     beginDrag(id,e) {
       if(e.button!==undefined && e.button!==0)return;
       if(!this.select(id))return;
@@ -314,10 +391,11 @@
       }
       if(e.button!==0 && e.button!==1 && e.button!==2)return;
       e.preventDefault();
-      const held=this.state.selected&&e.button===0;
+      const pan = e.shiftKey || e.button===1;
+      const held=this.state.selected && e.button===0 && !pan;
       const screen=held?this.targetScreen(this.state.selected):null;
       const nearTarget=screen && Math.hypot(e.clientX-screen.x,e.clientY-screen.y)<35;
-      const mode=held?(nearTarget||this.hitGhost(e.clientX,e.clientY)?'stage':'maybeOrbit'):'orbit';
+      const mode=pan?'pan':(held?(nearTarget||this.hitGhost(e.clientX,e.clientY)?'stage':'maybeOrbit'):'orbit');
       this.gesture={mode,pid:e.pointerId,x:e.clientX,y:e.clientY,lastX:e.clientX,lastY:e.clientY,moved:false};
       if(held){this.keyboardPoint=null;this.moveHeld(e.clientX,e.clientY,true);}
     }
@@ -333,24 +411,27 @@
       }
       if(g.mode==='pinch' && this.touches.size===2){
         const [a,b]=[...this.touches.values()], dist=Math.hypot(a.x-b.x,a.y-b.y)||1, cx=(a.x+b.x)/2, cy=(a.y+b.y)/2;
-        this.yaw-=(cx-g.cx)*.008;this.pitch=clamp(this.pitch+(cy-g.cy)*.006,-1.10,1.10);
-        this.zoomBy(dist/g.dist);g.dist=dist;g.cx=cx;g.cy=cy;this.onView('自由视角');return;
+        this.panBy(cx-g.cx,cy-g.cy);
+        this.zoomBy(dist/g.dist);g.dist=dist;g.cx=cx;g.cy=cy;return;
       }
       if (g.pid!==e.pointerId)return;
       if(Math.hypot(e.clientX-g.x,e.clientY-g.y)>4)g.moved=true;
       if(g.mode==='maybeOrbit'&&g.moved){g.mode='orbit';this.hideHeld();this.setState('selected');}
-      if(g.mode==='orbit'){
+      if(g.mode==='pan'){
+        this.panBy(e.clientX-g.lastX,e.clientY-g.lastY);
+        g.lastX=e.clientX;g.lastY=e.clientY;
+      }else if(g.mode==='orbit'){
         if(g.moved){this.yaw-=(e.clientX-g.lastX)*.008;this.pitch=clamp(this.pitch+(e.clientY-g.lastY)*.006,-1.10,1.10);this.updateCamera();this.onView('自由视角');}
         g.lastX=e.clientX;g.lastY=e.clientY;
       }else if(g.moved||g.mode==='stage')this.moveHeld(e.clientX,e.clientY,g.mode==='stage'&&!g.moved);
     }
     endPointer(e,canceled) {
-      this.touches.delete(e.pointerId);
+      this.touches.delete(e.pointerId);this.eventCapture.delete(e.pointerId);
       const g=this.gesture;if(!g)return;
       if(g.mode==='pinch'){if(this.touches.size<2)this.gesture=null;return;}
       if(g.pid!==e.pointerId)return;
       this.gesture=null;
-      if(g.mode==='orbit')return;
+      if(g.mode==='orbit'||g.mode==='pan')return;
       if(canceled){this.hideHeld();this.setState('selected');return;}
       if(g.mode==='card'&&!g.moved){this.setState('selected');return;}
       this.moveHeld(e.clientX,e.clientY,g.mode==='stage'&&!g.moved);this.commit();
@@ -371,14 +452,47 @@
     }
     setListeners() {
       this.canvas.style.touchAction='none';
-      this.canvas.addEventListener('pointerdown',e=>this.startCanvas(e));
-      this.canvas.addEventListener('contextmenu',e=>e.preventDefault());
-      this.canvas.addEventListener('wheel',e=>{e.preventDefault();this.zoomBy(Math.exp(-clamp(e.deltaY,-160,160)*.0015));},{passive:false});
-      window.addEventListener('pointermove',e=>this.movePointer(e),{passive:true});
-      window.addEventListener('pointerup',e=>this.endPointer(e,false));
-      window.addEventListener('pointercancel',e=>this.endPointer(e,true));
-      window.addEventListener('blur',()=>{if(this.gesture){this.gesture=null;this.touches.clear();if(this.state.selected){this.hideHeld();this.setState('selected');}}});
-      window.addEventListener('keydown',e=>this.keyboard(e));
+      const signal=this.events.signal;
+      this.canvas.addEventListener('pointerdown',e=>this.startCanvas(e),{signal});
+      this.canvas.addEventListener('contextmenu',e=>e.preventDefault(),{signal});
+      this.canvas.addEventListener('wheel',e=>{
+        e.preventDefault();
+        this.zoomBy(Math.exp(-clamp(e.deltaY,-160,160)*.0015));
+      },{passive:false,signal});
+      window.addEventListener('pointermove',e=>this.movePointer(e),{passive:true,signal});
+      window.addEventListener('pointerup',e=>this.endPointer(e,false),{signal});
+      window.addEventListener('pointercancel',e=>this.endPointer(e,true),{signal});
+      window.addEventListener('blur',()=>{
+        this.touches.clear();this.eventCapture.clear();
+        if(this.gesture){
+          this.gesture=null;
+          if(this.state.selected){this.hideHeld();this.setState('selected');}
+        }
+      },{signal});
+      window.addEventListener('keydown',e=>this.keyboard(e),{signal});
+    }
+    dispose() {
+      if(this.stopped)return;
+      this.stopped=true;
+      this.events.abort();
+      this.observe?.disconnect();
+      if(this.request)cancelAnimationFrame(this.request);
+      for(const [id,element] of this.eventCapture || []) {
+        if(element.hasPointerCapture(id))element.releasePointerCapture(id);
+      }
+      const materials = new Set([this.boneMat,this.previewMat,this.ghostMat,this.photoMat]);
+      const geometries = new Set();
+      this.scene?.traverse(object=>{
+        if(object.geometry)geometries.add(object.geometry);
+        if(object.material)materials.add(object.material);
+      });
+      for(const g of geometries)g.dispose();
+      for(const m of materials){m?.map?.dispose();m?.dispose();}
+      this.photoTarget?.dispose();
+      this.scene?.clear();this.photoScene?.clear();this.pieces?.clear();
+      this.photoCache?.clear();this.partsInMotion?.clear();this.eventCapture?.clear();
+      if(this.photoReader){this.photoReader.width=0;this.photoReader.height=0;}
+      if(this.renderer){this.renderer.dispose();this.renderer.forceContextLoss();}
     }
     drawFrame(now) {
       if(this.stopped)return;
@@ -398,7 +512,7 @@
       if(this.flashEnd){
         const remaining=this.flashEnd-now;
         if(remaining<=0){this.flashEnd=0;this.updateSocket();}
-        else if(!selected){this.sockets.scale.setScalar(this.sceneHeight*(.014+(1-remaining/440)*.024));this.ringLine.material.opacity=remaining/440;this.ringHalo.material.opacity=.6*remaining/440;this.dirty=true;}
+        else if(!selected){this.sockets.scale.setScalar((this.camera.top-this.camera.bottom)*(.013+(1-remaining/440)*.022));this.ringLine.material.opacity=remaining/440;this.ringHalo.material.opacity=.6*remaining/440;this.dirty=true;}
       }else if(this.ringLine.material.opacity!==.95){this.ringLine.material.opacity=.95;this.ringHalo.material.opacity=.75;}
       if(this.dirty){this.renderer.render(this.scene,this.camera);this.dirty=false;}
       this.request=requestAnimationFrame(this.drawFrame);
@@ -406,22 +520,49 @@
     thumbnail(id) {
       const part=this.pieces.get(id);if(!part)return '';
       if(this.photoCache.has(id))return this.photoCache.get(id);
-      if(!this.photoRenderer){
-        this.photoRenderer=new T.WebGLRenderer({alpha:true,antialias:true,preserveDrawingBuffer:true});this.photoRenderer.setSize(276,164,false);this.photoRenderer.setClearColor(0,0);
+      if(!this.photoTarget) {
+        // Render tray photographs on the existing GPU context. Browsers limit
+        // the number of simultaneous contexts, particularly on mobile devices.
+        this.photoTarget=new T.WebGLRenderTarget(276,164,{depthBuffer:true});
+        this.photoTarget.texture.colorSpace=T.SRGBColorSpace;
+        this.photoTarget.samples=this.renderer.capabilities.isWebGL2 ? Math.min(4,this.renderer.capabilities.maxSamples) : 0;
         this.photoScene=new T.Scene();lights(this.photoScene);
         this.photoMat=this.boneMat.clone();this.photoMat.color.setHex(0xd6c7ac);
+        this.photoReader=document.createElement('canvas');
+        this.photoReader.width=276;this.photoReader.height=164;
+        this.photoContext=this.photoReader.getContext('2d');
+        this.photoPixels=new Uint8Array(276*164*4);
+        this.photoImage=this.photoContext.createImageData(276,164);
       }
       const group=new T.Group();const bone=new T.Mesh(part.geometry,this.photoMat);
       const localCentre=part.geometry.boundingBox.getCenter(V());bone.position.copy(localCentre).multiplyScalar(-1);group.add(bone);
       const side=part.id.endsWith('R')?-1:1;
-      if(id.startsWith('patella'))group.rotation.set(-.18,.44*side,-.25*side);
-      else group.rotation.set(.08,.45*side,-.95*side);
+      const dims=part.geometry.boundingBox.getSize(V());
+      const elongated=dims.y>Math.max(dims.x,dims.z)*1.8 && !/spine|rib|stern|sacr/i.test(id);
+      if(elongated)group.rotation.set(.08,.40*side,-.95*side);
+      else group.rotation.set(-.08,.24*side,-.08*side);
       this.photoScene.add(group);group.updateMatrixWorld(true);
       const bounds=new T.Box3().setFromObject(group,true),size=bounds.getSize(V()),center=bounds.getCenter(V());
       const aspect=276/164, h=Math.max(size.y,size.x/aspect)*1.13;
       const cam=new T.OrthographicCamera(-h*aspect*.5,h*aspect*.5,h*.5,-h*.5,.0001,5);
       cam.position.copy(center).add(V(0,0,1));cam.lookAt(center);cam.updateProjectionMatrix();
-      this.photoRenderer.render(this.photoScene,cam);const url=this.photoRenderer.domElement.toDataURL('image/png');this.photoScene.remove(group);this.photoCache.set(id,url);return url;
+      const previous=this.renderer.getRenderTarget();
+      try {
+        this.renderer.setRenderTarget(this.photoTarget);
+        this.renderer.render(this.photoScene,cam);
+        this.renderer.readRenderTargetPixels(this.photoTarget,0,0,276,164,this.photoPixels);
+        const stride=276*4;
+        for(let row=0;row<164;row++) {
+          const src=(163-row)*stride;
+          this.photoImage.data.set(this.photoPixels.subarray(src,src+stride),row*stride);
+        }
+        this.photoContext.putImageData(this.photoImage,0,0);
+        const url=this.photoReader.toDataURL('image/png');
+        this.photoCache.set(id,url);return url;
+      } finally {
+        this.renderer.setRenderTarget(previous);
+        this.photoScene.remove(group);
+      }
     }
   }
   window.BoneWorkbench=BoneWorkbench;
