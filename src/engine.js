@@ -1,51 +1,6 @@
 /* Bone assembly workbench. World space is in metres, anterior is +Z. */
 (() => {
   'use strict';
-
-  // Both renderers use the same palette and one short, camera-independent flash.
-  class CreatureAppearance {
-    constructor(model) {
-      const troll = model.creature === 'troll';
-      this.ghost = troll ? 0x99c4ec : 0x89d8d2;
-      this.accent = troll ? '#ffc054' : '#b9ff65';
-      this.eyes = model.eyes || [];
-      if (this.eyes.length !== 2) return;
-      const [left, right] = this.eyes;
-      this.diameter = Math.hypot(...left.map((v, i) => v - right[i])) * .87;
-      this.reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-      this.spark = document.createElement('canvas');
-      this.spark.width = this.spark.height = 128;
-      const context = this.spark.getContext('2d');
-      const halo = context.createRadialGradient(64,64,0,64,64,64);
-      halo.addColorStop(0,'#ffffef');
-      halo.addColorStop(.1,'#ffffda');
-      halo.addColorStop(.19,this.accent);
-      halo.addColorStop(.38,this.accent + '94');
-      halo.addColorStop(1,this.accent + '00');
-      context.fillStyle = halo;
-      context.fillRect(0,0,128,128);
-      context.fillStyle = '#ffffea';
-      context.beginPath();
-      context.moveTo(64,40);
-      for (const [x,y] of [[68,60],[98,64],[68,68],[64,88],[60,68],[30,64],[60,60]]) {
-        context.lineTo(x,y);
-      }
-      context.fill();
-    }
-
-    eyeSize(now, complete) {
-      if (!complete) {
-        this.started = null;
-        return 0;
-      }
-      this.started ??= now;
-      const t = this.reducedMotion ? 1 : Math.min(1, (now - this.started) / 720);
-      const flare = t < .25 ? 1.45 * (1 - (1 - t * 4) ** 3) : 1 + .45 * ((1 - t) / .75) ** 2;
-      return this.diameter * flare;
-    }
-  }
-  window.CreatureAppearance = CreatureAppearance;
-
   const T = window.THREE;
   const UP = new T.Vector3(0, 1, 0);
   const HOME_POSE = new T.Quaternion();
@@ -60,13 +15,13 @@
     return new ArrayType(bytes.buffer);
   }
 
-  function lights(scene, creature) {
-    const sky = new T.HemisphereLight(0xfffae9, creature ? 0x695959 : 0x9ba49a, creature ? 1.05 : 1.52);
+  function lights(scene) {
+    const sky = new T.HemisphereLight(0xfffae9, 0x9ba49a, 1.52);
     const key = new T.DirectionalLight(0xfff6e9, 2.25);
     key.position.set(-3, 4.5, 4);
     const fill = new T.DirectionalLight(0xe0efeb, 0.52);
     fill.position.set(3, 1.0, 1.5);
-    const rim = new T.DirectionalLight(creature ? 0xa3e3ff : 0xfffae9, creature ? 1.65 : 1.02);
+    const rim = new T.DirectionalLight(0xfffae9, 1.02);
     rim.position.set(0.8, 2.5, -3.5);
     scene.add(sky, key, fill, rim);
   }
@@ -122,30 +77,13 @@
       this.renderer.setClearColor(0, 0);
       this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       this.renderer.outputColorSpace = T.SRGBColorSpace;
-      const creature = this.creature = model.creature ? new CreatureAppearance(model) : null;
-      lights(this.scene, creature);
-      this.ghostMat = new T.MeshStandardMaterial({
-        color: creature?.ghost ?? 0x728178, roughness: 0.95, transparent: true,
-        opacity: creature ? .5 : .34, depthWrite: !!creature, side: T.FrontSide, vertexColors:true
-      });
-      this.boneMat = new T.MeshStandardMaterial({color: creature ? 0xe7d4b3 : 0xd8c9ad, roughness: 0.78, metalness: 0, vertexColors: true});
+      lights(this.scene);
+      this.ghostMat = new T.MeshStandardMaterial({color: 0x728178, roughness: 0.95, transparent: true, opacity: 0.34, depthWrite: false, side: T.FrontSide, vertexColors:true});
+      this.boneMat = new T.MeshStandardMaterial({color: 0xd8c9ad, roughness: 0.78, metalness: 0, vertexColors: true});
 
       this.sceneBounds = new T.Box3();
       this.ghosts = [];
       for (const part of model.parts) this.addPart(part);
-      if (creature?.spark) {
-        const texture = new T.CanvasTexture(creature.spark);
-        texture.colorSpace = T.SRGBColorSpace;
-        // Let the actual skull occlude the sparks when turning away.
-        const material = new T.SpriteMaterial({map:texture, depthTest:true, depthWrite:false});
-        this.eyes = creature.eyes.map(position => {
-          const eye = new T.Sprite(material);
-          eye.position.fromArray(position);
-          eye.visible = false;
-          this.scene.add(eye);
-          return eye;
-        });
-      }
       this.sceneBounds.getSize(this.size = V());
       this.sceneBounds.getCenter(this.center = V());
       this.pivot = this.center.clone();
@@ -178,7 +116,7 @@
       this.pull = 0;
       this.snapFit = {strength:0,ready:false};
       this.guideMat = this.ghostMat.clone();
-      this.guideColor = new T.Color(creature?.accent ?? 0x418776);
+      this.guideColor = new T.Color(0x418776);
       this.guidePart = null;
       this.photoFrames = new Map();
       this.contactShadow = this.makeShadow();
@@ -202,8 +140,6 @@
 
     addPart(data) {
       const geometry = new T.BufferGeometry();
-      // The renderer translates positions into local space. Keep the original
-      // world-space typed array intact for contour matching and level re-entry.
       geometry.setAttribute('position', new T.BufferAttribute(unpack(data.positions, Float32Array), 3));
       geometry.setIndex(new T.BufferAttribute(unpack(data.indices, Uint32Array), 1));
       geometry.computeBoundingBox();
@@ -331,8 +267,7 @@
       if (selected?.ghost) {
         const glow=Math.max(this.hint ? .65 : 0, this.isFloating ? this.pull : 0);
         this.guideMat.color.copy(this.ghostMat.color).lerp(this.guideColor,glow);
-        this.guideMat.opacity=this.ghostMat.opacity+glow*(this.creature ? .42 : .24);
-        if (this.creature) this.guideMat.emissive.copy(this.guideColor).multiplyScalar(glow * .38);
+        this.guideMat.opacity=this.ghostMat.opacity+glow*.24;
         selected.ghost.material=glow>.001?this.guideMat:this.ghostMat;
       }
       this.dirty=true;
@@ -671,17 +606,6 @@
         if(t===1)this.partsInMotion.delete(part);
         this.dirty=true;
       }
-      if (this.eyes) {
-        const ready = this.state.phase === 'complete' && !this.partsInMotion.size;
-        const size = this.creature.eyeSize(now, ready);
-        if (this.dirty || size !== this.eyes[0].scale.x) {
-          for (const eye of this.eyes) {
-            eye.visible = size > 0 && Math.cos(this.yaw) > 0;
-            eye.scale.setScalar(size);
-          }
-          this.dirty = true;
-        }
-      }
       if(this.dirty){this.renderer.render(this.scene,this.camera);this.dirty=false;}
       this.request=requestAnimationFrame(this.drawFrame);
     }
@@ -699,9 +623,8 @@
       group.updateMatrixWorld(true);
       const bounds=new T.Box3().setFromObject(group,true),size=bounds.getSize(V()),center=bounds.getCenter(V());
       const aspect=276/164, h=Math.max(size.y,size.x/aspect)*1.13;
-      const distance = Math.max(1, size.z);
-      const cam=new T.OrthographicCamera(-h*aspect*.5,h*aspect*.5,h*.5,-h*.5,.0001,distance*2+1);
-      cam.position.copy(center).add(V(0,0,distance));cam.lookAt(center);cam.updateProjectionMatrix();cam.updateMatrixWorld(true);
+      const cam=new T.OrthographicCamera(-h*aspect*.5,h*aspect*.5,h*.5,-h*.5,.0001,5);
+      cam.position.copy(center).add(V(0,0,1));cam.lookAt(center);cam.updateProjectionMatrix();cam.updateMatrixWorld(true);
       const frame={group,bone,cam};
       this.photoFrames.set(id,frame);
       return frame;
@@ -715,9 +638,8 @@
         this.photoTarget=new T.WebGLRenderTarget(276,164,{depthBuffer:true});
         this.photoTarget.texture.colorSpace=T.SRGBColorSpace;
         this.photoTarget.samples=this.renderer.capabilities.isWebGL2 ? Math.min(4,this.renderer.capabilities.maxSamples) : 0;
-        this.photoScene=new T.Scene();lights(this.photoScene,this.creature);
-        this.photoMat=this.boneMat.clone();
-        if (!this.creature) this.photoMat.color.setHex(0xd6c7ac);
+        this.photoScene=new T.Scene();lights(this.photoScene);
+        this.photoMat=this.boneMat.clone();this.photoMat.color.setHex(0xd6c7ac);
         this.photoReader=document.createElement('canvas');
         this.photoReader.width=276;this.photoReader.height=164;
         this.photoContext=this.photoReader.getContext('2d');

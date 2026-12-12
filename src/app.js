@@ -2,16 +2,6 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const stages = {
-    goblin: {
-      tab:'哥布林', name:'洞穴哥布林', english:'Cave Goblin',
-      start:'宝箱旁的失窃案', cue:'一串脚印消失在空宝箱前。试着拼回这副尖耳骨架，看看谁拿走了钥匙。',
-      story:'这是个藏钥匙的行家。它把钥匙藏进自己的胸腔，又把藏宝图塞进臂骨之间。可惜每走一步，身上就叮当作响。'
-    },
-    troll: {
-      tab:'巨魔', name:'矿山巨魔', english:'Mountain Troll',
-      start:'矿井里的敲击声', cue:'废矿深处传来咚、咚两声。把石拳和弯牙拼回去，找出声音的主人。',
-      story:'矿工们循着敲击声找到了矿脉。巨魔只是想听听山那边有没有同伴回话。它等了很久，终于等来了一声小小的叮当。'
-    },
     lower: {tab:'下肢', name:'下肢骨骼', english:'Lower limb', start:'先从股骨开始', cue:'拿起一根股骨，观察球形的一端能嵌进骨盆的什么位置。'},
     upper: {tab:'上半身', name:'上半身骨骼', english:'Upper body', start:'观察肩带', cue:'选一块锁骨或肩胛骨，看看胸廓与上臂之间怎样连接。'},
     full: {tab:'全身', name:'全身骨骼', english:'Whole skeleton', start:'选择一个部位', cue:'从头颈、躯干、上肢或下肢中挑选部位，逐步拼起整副骨架。'}
@@ -22,56 +12,17 @@
     fibula: ['这根细长的骨位于小腿外侧。找靠近膝盖、位于胫骨旁的位置。','腓骨沿胫骨外侧向下延伸，末端形成外踝。'],
     patella: ['髌骨位于膝盖前方，尖端朝下。','髌骨位于膝关节前方，后面的关节面与股骨相接。']
   };
-  const models = window.OSTEO_MODELS || {};
+  const models = {...(window.OSTEO_MODELS || {})};
   if (!models.lower && window.BONE_MODEL) models.lower = window.BONE_MODEL;
-  const available = Object.keys(stages).filter(id => id in models);
-  const creatures = available.filter(id => stages[id].story);
-  const collection = new Set();
-  for (const id of creatures) {
-    try {
-      if (localStorage.getItem('osteo-snap:awakened:' + id)) collection.add(id);
-    } catch { /* Local files may have session-only storage. */ }
-  }
+  const available = Object.keys(stages).filter(id => models[id]);
   const sessions = new Map();
   const cards = new Map();
-  const pageSize = 8;
   const stage = $('stage'), tray = $('tray'), filter = $('regionFilter');
   let active, bench, pieces, catalog, session, thumbnails, previousCount, focusedId, sound;
 
   function setText(id, value) {
     const element = $(id);
     if (element.textContent !== value) element.textContent = value;
-  }
-
-  function refreshBook() {
-    setText('bookCount',collection.size + ' / ' + creatures.length);
-    for (const id of creatures) {
-      const entry = $('entry-' + id);
-      const awake = collection.has(id);
-      entry.classList.toggle('locked', !awake);
-      entry.querySelector('p').textContent = awake ? stages[id].story : '拼好骨架，唤醒它的故事。';
-      entry.querySelector('button').textContent = id === active ? '回到拼装台' : '前往拼装';
-    }
-  }
-
-  function awaken(id) {
-    collection.add(id);
-    focusedId = null;
-    bench.resetView();
-    try { localStorage.setItem('osteo-snap:awakened:' + id, '1'); } catch { /* Session only. */ }
-    refreshBook();
-    if (!sound || sound.state !== 'running') return;
-    const base = id === 'goblin' ? 392 : 196;
-    for (const [step,ratio] of [1,1.5,2,2.5].entries()) {
-      const note = sound.createOscillator(), gain = sound.createGain();
-      const start = sound.currentTime + .16 + step * .105;
-      note.frequency.value = base * ratio;
-      gain.gain.setValueAtTime(0, start);
-      gain.gain.linearRampToValueAtTime(.045,start + .025);
-      gain.gain.exponentialRampToValueAtTime(.0001,start + .9);
-      note.connect(gain).connect(sound.destination);
-      note.start(start); note.stop(start + 1);
-    }
   }
 
   function makePieces(model) {
@@ -184,42 +135,28 @@
   }
 
   function updateScrollControls() {
-    if (stages[active].story) return;
     const canScroll = tray.scrollHeight > tray.clientHeight + 3;
     $('trayScrollTools').hidden = !canScroll;
     $('trayUp').disabled = tray.scrollTop < 3;
     $('trayDown').disabled = !canScroll || tray.scrollTop + tray.clientHeight >= tray.scrollHeight - 3;
   }
 
-  function applyFilter(region, page = 0) {
+  function applyFilter(region) {
     session.region = region;
     filter.value = region;
-    const paged = !!stages[active].story;
-    const matches = pieces.filter(p => region === 'all' || p.region === region);
-    const pages = Math.ceil(matches.length/pageSize);
-    session.page = Math.max(0, Math.min(page, pages-1));
-    const start = session.page * pageSize;
-    const shown = new Set((paged ? matches.slice(start,start+pageSize) : matches).map(p => p.id));
-    for (const [id,card] of cards) card.hidden = !shown.has(id);
-    $('pageCount').hidden = !paged;
-    if (paged) {
-      $('trayScrollTools').hidden = pages < 2;
-      $('trayUp').disabled = session.page === 0;
-      $('trayDown').disabled = session.page === pages-1;
-      setText('pageCount',(session.page+1) + ' / ' + pages);
-    }
+    for (const [id,card] of cards) card.hidden = region !== 'all' && catalog.get(id).region !== region;
     tray.scrollTop = 0;
     updateScrollControls();
   }
 
   function setupFilter() {
     const regions = [...new Set(pieces.map(piece => piece.region))];
-    const regionOrder = ['头部','头颈','躯干','胸背','手臂','上肢','双腿','下肢'];
+    const regionOrder = ['头颈','躯干','胸背','上肢','下肢'];
     regions.sort((a,b) => regionOrder.indexOf(a) - regionOrder.indexOf(b));
     filter.replaceChildren(new Option('全部部位','all'), ...regions.map(r => new Option(r,r)));
     $('regionLabel').hidden = regions.length < 2;
     $('trayTools').hidden = regions.length < 2 && pieces.length <= 8;
-    applyFilter(regions.includes(session.region) ? session.region : 'all', session.page);
+    applyFilter(regions.includes(session.region) ? session.region : 'all');
   }
 
   function fillThumbnail(id) {
@@ -249,11 +186,7 @@
   function update(state) {
     const placed = new Set(state.placed), count = placed.size, total = pieces.length;
     const selected = catalog.get(state.selected), last = catalog.get(state.lastId);
-    const fantasy = !!stages[active].story;
-    if (count > previousCount) {
-      playSeat();
-      if (fantasy && count === total) awaken(active);
-    }
+    if (count > previousCount) playSeat();
     previousCount = count;
     session.placed = [...placed];
     for (const [id,card] of cards) {
@@ -268,10 +201,7 @@
       focusedId = null;
       bench?.resetView();
     }
-    const solved = fantasy && count === total;
     $('focusPartBtn').disabled = !selected;
-    $('focusPartBtn').hidden = solved;
-    $('openReward').hidden = !solved;
     $('hintBtn').disabled = count === total;
     setText('progressText',count + ' / ' + total);
     const progress = $('progressBar');
@@ -305,29 +235,13 @@
       headline = meta.tab + '拼装完成'; detail = '拖动空白处，转动观察拼好的骨架。';
       name = total + ' 块骨件已归位'; info = '可以切换练习，或重新拼装当前部位。';
     }
-    if (fantasy) {
-      if (solved) {
-        headline = meta.name + '苏醒了！'; detail = '它的画像和故事已收入图鉴。';
-        name = '遗骨已集齐'; info = '打开图鉴，看看它生前的模样。';
-      } else if (!selected && !last) {
-        headline = '唤醒' + meta.name;
-        detail = '从骨匣拿起一块遗骨，贴近它的轮廓，转正后松手。';
-      } else if (state.phase === 'selected') {
-        detail = '点一下相应轮廓放下，也可以放大观察。';
-      } else if (state.phase === 'wrong') {
-        detail = '试试另一边，或拖动空白处转一转骨架。';
-      } else if (state.phase === 'placed' && ![...cards.values()].some(card => !card.hidden && !card.disabled)) {
-        detail = session.region === 'all' ? '这一页已拼完，翻页找找剩下的遗骨。' : '这个部位已拼完，换个部位继续吧。';
-      }
-    }
     setText('status',headline); setText('hintText',detail);
     setText('selectionName',name); setText('selectionInfo',info);
   }
 
   function setViewLabel(label) {
-    const subject = stages[active].story ? '它的' : '人体';
-    setText('viewLabel',label);
-    setText('sideNote',label === '正面' ? subject+'左侧在画面右边' : label === '背面' ? subject+'左侧在画面左边' : '');
+    setText('viewLabel',label === '正面' || label === '背面' ? label+'观' : label);
+    setText('sideNote',label === '正面' ? '人体左侧在画面右边' : label === '背面' ? '人体左侧在画面左边' : '');
   }
 
   function makeCanvas() {
@@ -343,10 +257,6 @@
     thumbnails?.disconnect(); thumbnails = null;
     bench?.dispose(); bench = null;
     active = id; focusedId = null;
-    const fantasy = !!stages[id].story;
-    document.body.dataset.stage = id;
-    document.body.classList.toggle('fantasy',fantasy);
-    refreshBook();
     if (!sessions.has(id)) sessions.set(id,{placed:[], region:'all', hints:false, thumbs:new Map()});
     session = sessions.get(id);
     const saved = [...session.placed], model = models[id], meta = stages[id];
@@ -356,12 +266,10 @@
     cards.clear();
     buildCards();
     setupFilter();
+    document.body.dataset.stage = id;
     document.title = '骨骼拼装 · ' + meta.name;
     setText('moduleTitle',meta.name); setText('moduleSubtitle',meta.english);
-    setText('restartMessage',meta.name + '已归位的骨件会放回托盘。');
-    setText('trayTitle',fantasy ? '遗骨匣' : '骨件托盘');
-    setText('focusLabel',fantasy ? '放大观察' : '查看关节');
-    $('focusPartBtn').title = fantasy ? '放大所选遗骨的位置' : '放大所选骨件的关节位置';
+    setText('restartMessage',meta.tab + '练习中已归位的骨件会放回托盘。');
     for (const tab of $('stageNav').children) tab.setAttribute('aria-pressed',String(tab.dataset.stage === id));
     $('hintBtn').setAttribute('aria-pressed',String(session.hints));
     $('hintBtn').classList.toggle('is-active',session.hints);
@@ -373,12 +281,12 @@
     };
     try {
       bench = new window.BoneWorkbench(options);
-      setText('inspectHelp','选中骨件后可放大相应位置。拖动空白处旋转，滚轮或双指捏合缩放。');
+      setText('inspectHelp','选中骨件后点“查看关节”可放大相应位置。拖动空白处旋转，滚轮或双指捏合缩放。');
     } catch (error) {
       console.info('Using the Canvas anatomy view.',error);
       options.canvas = makeCanvas();
       bench = new window.FlatBoneWorkbench(options);
-      setText('inspectHelp','选中骨件后可放大相应位置。放下骨件后拖动空白处旋转，滚动鼠标滚轮缩放。');
+      setText('inspectHelp','选中骨件后点“查看关节”可放大相应位置。放下骨件后拖动空白处旋转，滚动鼠标滚轮缩放。');
     }
     window.workbench = bench;
     if (saved.length) bench.restorePlaced(saved);
@@ -407,16 +315,7 @@
   }
 
   function setupDialogs() {
-    const book = $('bookDialog');
-    $('openReward').addEventListener('click',() => book.showModal());
-    for (const id of creatures) {
-      $('entry-' + id).querySelector('button').addEventListener('click', () => {
-        book.close();
-        switchStage(id);
-        location.hash = id;
-      });
-    }
-    for (const [open, which, close] of [['helpBtn','helpDialog','closeHelpBtn'],['restartBtn','restartDialog','cancelRestart'],['bookBtn','bookDialog','closeBook']]) {
+    for (const [open, which, close] of [['helpBtn','helpDialog','closeHelpBtn'],['restartBtn','restartDialog','cancelRestart']]) {
       const dialog = $(which);
       $(open).addEventListener('click',() => dialog.showModal());
       $(close).addEventListener('click',() => dialog.close());
@@ -438,10 +337,7 @@
     filter.addEventListener('change',() => applyFilter(filter.value));
     tray.addEventListener('scroll',updateScrollControls,{passive:true});
     for (const [id,dir] of [['trayUp',-1],['trayDown',1]]) {
-      $(id).addEventListener('click',() => {
-        if (stages[active].story) applyFilter(session.region, session.page+dir);
-        else tray.scrollBy({top:dir * tray.clientHeight, behavior:'auto'});
-      });
+      $(id).addEventListener('click',() => tray.scrollBy({top:dir * tray.clientHeight, behavior:'auto'}));
     }
     new ResizeObserver(updateScrollControls).observe(tray);
     $('hintBtn').addEventListener('click',() => {
