@@ -1,0 +1,168 @@
+/* Two fantasy levels share a night-time workbench and a collectible field guide. */
+:root{--portraits:url("bestiary.webp")}
+#bookCount{font:600 12px ui-monospace,monospace;white-space:nowrap}
+#bookDialog{width:min(590px,94vw)}
+#restartBtn{padding:0;width:36px}
+.entries{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px}
+.entries article{position:relative;min-width:0;display:flex;flex-direction:column}
+.entries h3{font-size:17px;letter-spacing:.04em;margin:13px 0 5px}
+.entries p{margin-bottom:16px}
+.entries button{margin-top:auto}
+.portrait{
+  aspect-ratio:1;position:relative;border-radius:8px;
+  background:var(--portraits) 0 center / 200% 100%;box-shadow:inset 0 0 0 1px #dab87885;
+}
+#entry-troll .portrait{background-position:100% center}
+.locked .portrait{filter:grayscale(1) brightness(.68) contrast(.85)}
+.locked .portrait::after{
+  content:"?";position:absolute;inset:0;display:grid;place-items:center;
+  background:#091819cc;color:#ffedbc;font:italic 54px Georgia,serif;border-radius:inherit;
+}
+.fantasy{
+  color-scheme:dark;--paper:#0b171a;--panel:#132528;--ink:#f1e9d4;
+  --green:#ffd692;--muted:#a5b8b3;--sub:#b4c6c1;--line:#41524b;
+  --gold:#e7c382;--edge:#796443;--gem:#8ce5cd;
+  background:radial-gradient(ellipse at top,#193336,#0a1518 78%);min-height:100svh;
+}
+.fantasy[data-stage="troll"]{--gem:#ffbd78}
+.fantasy .masthead{background:#101e20;border-bottom-color:#544b37}
+.fantasy .brand-mark{background:#253535;color:var(--gold);border:1px solid var(--edge);border-radius:10px}
+.fantasy .brand h1{color:#fae4b6}
+.fantasy #stageNav{border:0;background:transparent;padding:0;gap:4px}
+.fantasy .stage-tab{
+  color:#b3c3bf;min-height:38px;border:1px solid transparent;display:flex;
+  align-items:center;justify-content:center;gap:8px;padding:5px 12px;
+}
+.fantasy .stage-tab:hover{background:#243536}
+.fantasy .stage-tab[aria-pressed=true]{
+  border-color:#997d4f;color:#ffe2a9;
+  background:linear-gradient(#423c2b,#2c2b20);box-shadow:inset 0 0 0 2px #231f1780;
+}
+.fantasy .stage-tab[data-stage="troll"]{margin-right:12px;position:relative}
+.fantasy .stage-tab[data-stage="troll"]::after{
+  position:absolute;content:"";right:-10px;width:1px;height:20px;background:#596054;
+}
+.fantasy .stage-tab:is([data-stage="goblin"],[data-stage="troll"])::before{
+  content:"";width:26px;height:26px;background:var(--portraits) 0 center/200% 100%;
+  border-radius:50%;box-shadow:0 0 0 1px #a68a57;
+}
+.fantasy .stage-tab[data-stage="troll"]::before{background-position:100% center}
+.fantasy .prog-track{height:7px;background:#263a3a;outline:1px solid #445552}
+.fantasy #progressBar{background:var(--gem)}
+.fantasy #progressText{color:var(--gem)}
+.fantasy .tool{
+  background:#182a2c;color:#e3d7bb;border-color:#495852;min-height:36px;
+  box-shadow:inset 0 1px #fff1;font-size:14px;
+}
+.fantasy .tool:hover:not(:disabled){border-color:#c5a972;color:#f8e3b3;background:#263638}
+.fantasy .tool:disabled{opacity:.52}
+.fantasy #bookBtn,.fantasy #openReward{color:var(--gold);border-color:#716043;background:#2c2d24}
+.fantasy #openReward{margin-left:auto;white-space:nowrap;flex:none}
+.fantasy #bookCount{opacity:.85}
+.fantasy :focus-visible{outline-color:var(--gem)}
+.fantasy .stage-card,.fantasy .tray-panel{
+  border-radius:13px;border-color:#786649;
+  background:linear-gradient(145deg,#1a3031 0%,#122124 48%,#111e21 100%);
+  box-shadow:0 7px 23px #0003,inset 0 0 0 3px #0d1719;
+}
+.fantasy .specimen-window{
+  background:linear-gradient(180deg,#07131680,transparent 28%,transparent 82%,#09141433),
+    url("crypt.webp") center / 100% 100% no-repeat #0d2528;
+}
+.fantasy .specimen-window::before{
+  background:none;inset:6px;border:1px solid #e4be7530;border-radius:7px;opacity:1;
+}
+.fantasy .stage-heading{top:clamp(19px,2.3vw,38px);left:clamp(21px,2.4vw,38px);text-shadow:0 2px 8px #000,0 0 15px #0009}
+.fantasy .stage-heading h2{color:#ffedc9;font-size:clamp(24px,2.35vw,40px)}
+.fantasy .latin{color:#ddc389;letter-spacing:.045em}
+.fantasy .stage-controls .tool,.fantasy .view-tag{background:#0c1c1ecf;border-color:#9a8651a3;color:#f1dbaf}
+.fantasy .view-tag{font-size:12px;letter-spacing:.02em;pointer-events:none}
+.fantasy #sideNote::before{color:#af9d80}
+.fantasy #hintBtn[aria-pressed="true"],.fantasy .dialog-actions .primary{
+  color:#182023;background:var(--gold);border-color:#ffe4aa;
+}
+.fantasy .stage-foot{background:#142629;border-color:#756143}
+.fantasy .status-icon,.fantasy .selection-icon{background:none;color:var(--gold)}
+.fantasy .status-icon{border:1px solid #6b613e;background:#363628}
+.fantasy #status,.fantasy #selectionName{color:#f3ddb3;font-size:15px}
+.fantasy #selectionInfo,.fantasy #hintText{font-size:13px}
+.fantasy :is([data-phase=aligned],[data-phase=complete]) + .stage-foot #status{color:var(--gem)}
+.fantasy .tray-panel{padding:clamp(16px,1.6vw,28px) clamp(14px,1.3vw,23px) 0}
+.fantasy .tray-title svg,.fantasy .tray-head h2{color:#eed5a6}
+.fantasy .tray-head{margin-bottom:12px}
+.fantasy .tray-head h2{font:700 20px/1.4 "Songti SC","SimSun",serif;letter-spacing:.08em}
+.fantasy #trayCount{background:none;font-size:13px;color:#bbc8bf;padding-right:0}
+.fantasy .region-control,.fantasy .region-control select{font-size:13px}
+.fantasy .tray-scroll-tools .tool{min-height:30px}
+.fantasy #tray{scrollbar-color:#69796e transparent;gap:9px;grid-auto-rows:max(83px, calc((100% - 27px)/4))}
+.fantasy .bone-card{
+  border-color:#4d6058;background:radial-gradient(ellipse at 50% 40%,#31484a,#1a3033 82%);
+  box-shadow:inset 0 0 0 2px #102025,0 1px 3px #0003;border-radius:8px;padding:6px 6px 9px;
+}
+.fantasy .bone-card:hover:not(:disabled){
+  background:radial-gradient(ellipse at 50% 40%,#405956,#233c3c);border-color:#c5ac72;
+}
+.fantasy .bone-card.is-selected{
+  background:#2d423b;border-color:var(--gold);box-shadow:inset 0 0 0 2px #615438;
+}
+.fantasy .bone-card.is-selected::after{background:var(--gold)}
+.fantasy .bone-card.is-placed{border-color:#42504c;background:#142427}
+.fantasy .bone-card.is-placed::after{background:#253c35;color:var(--gem)}
+.fantasy .bone-card .thumb{filter:drop-shadow(1px 4px 3px #0a1518a1);margin-bottom:2px}
+.fantasy .bone-name{color:#e4e0cf;text-align:center;font-size:14px;font-weight:500}
+.fantasy .bone-latin{display:none}
+.fantasy .selection-foot{min-height:91px;margin-top:12px;padding:12px 0;gap:6px}
+.fantasy .selection-icon{width:23px;height:23px}
+.fantasy dialog{background:var(--panel);border-color:#82704e;box-shadow:0 20px 90px #0009}
+.fantasy dialog::backdrop{background:#030e10bd;backdrop-filter:blur(4px)}
+.fantasy .dialog-heading h2,.fantasy .entries h3{color:#f1d196}
+.fantasy .entries button{border:1px solid #897145;color:#f4d391}
+.fantasy .tray-scroll-tools svg{transform:rotate(-90deg)}
+#pageCount{min-width:45px;text-align:center;color:var(--sub);font-size:13px;font-variant-numeric:tabular-nums}
+@media(min-width:761px) and (max-width:1120px){
+  .mast-inner,.mast-primary,.header-tools,.progress-box{gap:8px}
+  .mast-inner{padding-inline:16px}
+  .progress-box{padding:0;border:0;margin:0}
+  .brand h1{font-size:21px}.brand{gap:8px}
+  .prog-label,#bookCount{display:none}
+  .stage-tab,.fantasy .stage-tab{padding-inline:8px;min-width:48px}
+  .fantasy .stage-heading{left:20px;top:22px}
+}
+@media(min-width:761px) and (max-width:920px){
+  .prog-track,.fantasy .stage-tab:is([data-stage="goblin"],[data-stage="troll"])::before{display:none}
+  .stage-tab,.fantasy .stage-tab{padding-inline:5px;min-width:44px}
+  .fantasy .stage-heading h2{font-size:21px}
+  .fantasy .stage-controls{gap:5px}
+  .fantasy .stage-controls .tool{font-size:12px}
+  .fantasy .view-tag #sideNote{display:none}
+}
+@media(max-width:760px){
+  .stage-tab,.fantasy .stage-tab{padding:5px 3px;min-width:0;min-height:32px;font-size:13px}
+  .fantasy .stage-tab:is([data-stage="goblin"],[data-stage="troll"])::before{display:none}
+  .fantasy .stage-tab[data-stage="troll"]{margin-right:6px}
+  .fantasy .stage-tab[data-stage="troll"]::after{right:-6px;height:14px}
+  .fantasy .stage-heading{top:11px;left:15px}
+  .fantasy .stage-heading h2{font-size:21px;line-height:1.2}
+  .fantasy .tool{min-height:32px;font-size:12px}
+  .fantasy .tray-panel{padding:10px 12px 0}
+  .fantasy .tray-head{margin-bottom:6px}
+  .fantasy .tray-head h2{font-size:17px}
+  .fantasy .view-tag{font-size:11px}
+  .fantasy #tray{grid-auto-rows:76px;gap:5px;max-height:160px}
+  .fantasy .bone-card{padding:4px 2px 6px}
+  .fantasy .bone-name{font-size:12px}
+  .fantasy .selection-foot{padding:9px 0;margin-top:8px;min-height:73px}
+  .fantasy #status,.fantasy #selectionName{font-size:14px}
+  .fantasy #hintText,.fantasy #selectionInfo{font-size:12px}
+  .fantasy .specimen-window{background-size:100% 100%,120% 100%}
+  .fantasy #openReward{padding-inline:7px}
+  #bookDialog{padding:16px}
+  .entries{gap:10px}
+}
+@media(max-width:390px){
+  .brand-mark{display:none}
+  .stage-tab,.fantasy .stage-tab{font-size:12px}
+  .fantasy .stage-heading h2{font-size:19px}
+  .header-tools{gap:4px}
+  .fantasy .bone-name{font-size:11px}
+}

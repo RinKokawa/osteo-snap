@@ -3,6 +3,7 @@
   'use strict';
   const makeCanvas = (w, h) => Object.assign(document.createElement('canvas'), {width:w, height:h});
   function readBuffer(encoded, Type) {
+    if (typeof encoded !== 'string') return encoded;
     const binary = atob(encoded), bytes = new Uint8Array(binary.length);
     for (let i=0;i<binary.length;i++) bytes[i]=binary.charCodeAt(i);
     return new Type(bytes.buffer);
@@ -27,8 +28,8 @@
   }
 
   // Resolve the front-most triangle per pixel; interpolate normals for smooth bone surfaces.
-  function shadeBone(part, cosine, sine) {
-    const density=790, v=part.vertices, ix=part.triangles, normals=part.normals;
+  function shadeBone(part, cosine, sine, density, creature) {
+    const v=part.vertices, ix=part.triangles, normals=part.normals;
     const nv=v.length/3, U=new Float32Array(nv), V=new Float32Array(nv), D=new Float32Array(nv), light=new Float32Array(nv);
     let x0=Infinity,x1=-Infinity,y0=Infinity,y1=-Infinity,depth=0;
     for (let i=0;i<nv;i++) {
@@ -44,6 +45,8 @@
     const w=Math.max(2,Math.ceil((x1-x0)*density)+2), h=Math.max(2,Math.ceil((y1-y0)*density)+2);
     const canvas=makeCanvas(w,h), context=canvas.getContext('2d');
     const pixels=context.createImageData(w,h), data=pixels.data, zBuffer=new Float32Array(w*h).fill(-Infinity);
+    const ghost = creature && !part.fixed ? makeCanvas(w,h) : null;
+    const ghostPixels = ghost && context.createImageData(w,h);
     for(let i=0;i<nv;i++){U[i]=(U[i]-x0)*density;V[i]=(y1-V[i])*density;}
     for(let i=0;i<ix.length;i+=3){
       const a=ix[i],b=ix[i+1],c=ix[i+2];
@@ -60,11 +63,32 @@
         if(z<zBuffer[n]) continue;
         zBuffer[n]=z;
         const g=light[a]*p+light[b]*q+light[c]*r, k=n*4;
-        data[k]=164+83*g; data[k+1]=149+88*g; data[k+2]=121+94*g; data[k+3]=255;
+        if (creature) {
+          data[k]=109+146*g; data[k+1]=92+154*g; data[k+2]=68+146*g;
+        } else {
+          data[k]=164+83*g; data[k+1]=149+88*g; data[k+2]=121+94*g;
+        }
+        data[k+3]=255;
+        if (ghostPixels) {
+          const shade = .43 + g*.57;
+          ghostPixels.data[k] = (creature.ghost >> 16) * shade;
+          ghostPixels.data[k+1] = ((creature.ghost >> 8) & 255) * shade;
+          ghostPixels.data[k+2] = (creature.ghost & 255) * shade;
+          ghostPixels.data[k+3] = 255;
+        }
       }
     }
     context.putImageData(pixels,0,0);
-    return {canvas,x:x0,y:y1,w:w/density,h:h/density,depth:depth/nv,zBuffer,density};
+    if (ghost) ghost.getContext('2d').putImageData(ghostPixels,0,0);
+    return {canvas,ghost,x:x0,y:y1,w:w/density,h:h/density,depth:depth/nv,zBuffer,density};
+  }
+
+  function depthAt(sprite,u,v) {
+    const x=Math.floor((u-sprite.x)*sprite.density);
+    const y=Math.floor((sprite.y-v)*sprite.density);
+    const {width,height}=sprite.canvas;
+    if (x<0 || y<0 || x>=width || y>=height) return -Infinity;
+    return sprite.zBuffer[y*width+x];
   }
 
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
@@ -75,6 +99,9 @@
       this.canvas = canvas;
       this.context = canvas.getContext('2d');
       this.model = model;
+      this.creature = model.creature ? new window.CreatureAppearance(model) : null;
+      // Give the small and large creatures equal cache budgets and detail.
+      this.density = this.creature ? 1450 / (model.bounds[1][1] - model.bounds[0][1]) : 790;
       this.onChange = onChange || (() => {});
       this.onView = onView || (() => {});
       this.parts = new Map(model.parts.map(p => [p.id, decodePart(p)]));
@@ -168,7 +195,7 @@
       if (!this.cache.has(key)) {
         if (this.cache.size >= 3) this.cache.delete(this.cache.keys().next().value);
         const list = new Map(), c = Math.cos(yaw), s = Math.sin(yaw);
-        this.parts.forEach((p, id) => list.set(id, shadeBone(p,c,s)));
+        this.parts.forEach((p, id) => list.set(id, shadeBone(p,c,s,this.density,this.creature)));
         this.cache.set(key,list);
       }
       return this.cache.get(key);
@@ -312,10 +339,7 @@
       const u = (x-g.box.left-g.x)/g.scale, v = (g.y-y+g.box.top)/g.scale;
       let nearest = -Infinity, id = null;
       for (const [candidate, s] of this.sheet()) {
-        const px = Math.floor((u-s.x)*s.density);
-        const py = Math.floor((s.y-v)*s.density);
-        if (px<0 || py<0 || px>=s.canvas.width || py>=s.canvas.height) continue;
-        const depth = s.zBuffer[py*s.canvas.width+px];
+        const depth = depthAt(s,u,v);
         if (depth>nearest) { nearest = depth; id = candidate; }
       }
       return id;
@@ -509,10 +533,26 @@
         const {width,height}=sprite.canvas, mask=makeCanvas(width,height);
         const c=mask.getContext('2d');
         c.drawImage(sprite.canvas,0,0);
-        c.globalCompositeOperation='source-in';c.fillStyle='#4b9276';c.fillRect(0,0,width,height);
+        c.globalCompositeOperation='source-in';c.fillStyle=this.creature?.accent ?? '#4b9276';c.fillRect(0,0,width,height);
         sprite.highlight=mask;
       }
       return sprite.highlight;
+    }
+    drawEyes(now,g,sprites) {
+      const ready = this.phase === 'complete' && !this.motion;
+      const size = this.creature.eyeSize(now,ready) * g.scale;
+      if (!ready) return;
+      if (size !== this.creature.diameter * g.scale) this.invalidate();
+      if (size <= 0 || g.cosine <= 0) return;
+      for (const [x,y,z] of this.creature.eyes) {
+        const u = g.cosine*x - g.sine*z;
+        const depth = g.sine*x + g.cosine*z;
+        const hidden = sprites.some(([,sprite]) => depthAt(sprite,u,y) > depth);
+        if (!hidden) {
+          this.context.drawImage(this.creature.spark, g.x + u*g.scale - size/2,
+            g.y - y*g.scale - size/2, size, size);
+        }
+      }
     }
     draw() {
       const g = this.descriptor(), {box,scale} = g, c = this.context, dpr = Math.min(2,devicePixelRatio||1);
@@ -528,14 +568,16 @@
       for (const [id,s] of sorted) {
         if (this.motion?.seat && this.motion.id===id) continue;
         const part=this.parts.get(id), x=g.x+s.x*scale,y=g.y-s.y*scale;
-        c.globalAlpha = part.fixed || this.placed.has(id) ? 1 : .38;
-        c.drawImage(s.canvas,x,y,s.w*scale,s.h*scale);
+        const installed = part.fixed || this.placed.has(id);
+        c.globalAlpha = installed ? 1 : this.creature ? .52 : .38;
+        c.drawImage(installed ? s.canvas : s.ghost || s.canvas,x,y,s.w*scale,s.h*scale);
         if (id===this.selected && (this.hints || this.weight>.02)) {
-          c.globalAlpha=Math.max(this.hints ? .32 : 0,this.weight*.42);
+          c.globalAlpha=Math.max(this.hints ? .32 : 0,this.weight*.42) * (this.creature ? 1.65 : 1);
           c.drawImage(this.highlight(s),x,y,s.w*scale,s.h*scale);
         }
       }
       c.globalAlpha = 1;
+      if (this.creature?.spark) this.drawEyes(now,g,sorted);
       if (this.motion) {
         const m=this.motion,s=sprites.get(m.id), dest=this.spriteCenter(s,g), a=m.from;
         const t=clamp((now-m.time)/(m.seat?165:105),0,1);
